@@ -1,0 +1,16 @@
+.DS_Store
+*.app/
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+.env
+.env.*
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+work/
