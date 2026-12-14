@@ -1,5 +1,7 @@
 # Timebox Desk
 
+<img src="branding/TimeboxDesk.png" alt="Timebox Desk icon" width="96">
+
 Timebox Desk shows AI coding thread counts and local images on the 16×16 Divoom Timebox Evo. It runs on Apple Silicon Macs with macOS 13 or later and uses the Mac’s Bluetooth stack.
 
 ## Build and run
@@ -21,19 +23,23 @@ The app reads local data from enabled tools. No API keys are required.
 
 If the LE scan fails or the Timebox stays on its clock, connect **Timebox-Evo-audio** under **System Settings → Bluetooth**. In Timebox Desk, click **Refresh**, select the paired Timebox from the menu, and click **Connect**. A power cycle can release the serial channel if it fails to open. If Bluetooth access was denied, allow Timebox Desk under **System Settings → Privacy & Security → Bluetooth**.
 
-**Choose Image…** shows a local image scaled and letterboxed onto the panel. **Brightness** controls the hardware. Closing the window moves the app to the menu bar and leaves the display running. Click the grid icon and choose **Show Timebox Desk** to reopen the window, or **Quit Timebox Desk** to stop it.
+After a successful connection, Timebox Desk remembers that Evo and reconnects on launch, after waking the Mac, and when the Evo comes back into range. To retry immediately, click the menu-bar icon and choose **Reconnect Timebox**. **Disconnect** pauses automatic reconnection until you connect again.
+
+**Choose Image…** shows a local image scaled and letterboxed onto the panel. Timebox Desk saves the selected screen and the rendered 16×16 image locally and restores both on launch. **Brightness** controls the hardware. Closing the window moves the app to the menu bar and leaves the display running. Click the menu-bar icon and choose **Show Timebox Desk** to reopen the window, or **Quit Timebox Desk** to stop it.
 
 ## Feeds and screens
 
-**Combined** is the default feed and includes all enabled tools. Use **Display → Enabled tools** in the app or **Enabled tools** under the menu-bar grid icon to include or exclude T3 Code, Codex Desktop, and Claude Desktop. Pick **Slideshow** to rotate through enabled tools about every ten seconds. A bar along the bottom of the Evo identifies the current page: left for T3 Code, center for Codex Desktop, right for Claude Desktop. You can also select one tool directly.
+**Combined** is the default feed and includes all enabled tools. Use **Display → Enabled tools** in the app or **Enabled tools** under the menu-bar icon to include or exclude T3 Code, Codex Desktop, and Claude Desktop. Pick **Slideshow** to rotate through enabled tools about every ten seconds. A bar along the bottom of the Evo identifies the current page: left for T3 Code, center for Codex Desktop, right for Claude Desktop. You can also select one tool directly.
 
 Choose **Thread counts** or **Image** as the screen. An amber chevron and a small amber bar indicate a blocker in another enabled tool. If the displayed tool also has a blocker, it keeps the pause icon alongside the bar.
 
 | Source | Local coverage |
 | --- | --- |
-| T3 Code | Local projects, active runs and pending approvals or questions, unread completions, and T3 settlement. |
-| Codex Desktop | Local desktop threads, recent recorded turn activity, and unread results from desktop read receipts. Approval and input signals depend on the local event record. A reviewed completion stays in the third row while its thread is unarchived. |
-| Claude Desktop | Local sessions from the Code tab. Activity comes from recent session timestamps, unread completions from the last-focus timestamp, and blockers from saved interruptions awaiting a person. The feed covers local Code sessions. Claude chat, Cowork, and cloud Code require a separate integration. A reviewed completion stays in the third row while its session is unarchived. |
+| T3 Code | Each listed thread counts once, including work that T3 runs through Codex or Claude. Background subagents, commands, and tools can keep the thread in progress after its main run ends. Child approvals and questions appear on the parent. T3 visits and settlement determine which finished threads remain visible. |
+| Codex Desktop | Timebox reads the latest turn from the local history index and event log, including long turns and pending approvals. An asynchronous question stays pending until the next user message or the end of the turn. Desktop read receipts distinguish unread and reviewed results. |
+| Claude Desktop | Local Code sessions and their side sessions count separately. Timebox matches live Claude Desktop workers to sessions and falls back to recent activity timestamps. It compares the last turn with the last focus time to estimate unread results. Older sessions without a turn timestamp use their completed turn count and last activity. Saved interruptions awaiting a person count as blockers. |
+
+Reviewed Codex and Claude results stay in the third row until archived. The feeds cover local desktop work. Standalone CLI runs, Claude chat, Cowork, and cloud Code are outside their scope.
 
 ## The three rows
 
@@ -49,13 +55,23 @@ When an enabled tool records a new completion, the checkmark appears for about 1
 
 ## Menu bar and settings
 
-The grid gains **×** when the Timebox is disconnected and **◷** when the displayed feed is stale. Open the menu to see which feeds are affected. A feed becomes stale after 20 seconds without a successful refresh or when its first read fails. Its last successful counts remain visible during a refresh failure.
+The main window and the menu bar’s **Feed Status** show each tool’s status and last successful refresh. A feed is **Healthy** after a successful read, **Missing** when its local data hasn’t appeared, **Stale** after a read failure or 20 seconds without a successful refresh, and **Incompatible** when its data uses an unsupported format. A disabled feed pauses refreshes.
 
-Open **Settings…** from the window or the grid menu. **Launch at login** registers Timebox Desk with macOS Login Items. **Dim during quiet hours** uses your Mac’s local clock, defaults to 22:00–07:00 at 10%, and returns to the usual brightness when the interval ends. Both are opt-in.
+The menu-bar icon gains **×** when the Timebox is disconnected, **◷** when a displayed feed is stale, and **!** when a displayed feed is missing or incompatible. The last successful counts stay visible during a read failure. A feed contributes counts after its first successful read. The panel shows dashes if there is no snapshot to display.
+
+Open **Settings…** from the window or the menu bar. **Launch at login** registers Timebox Desk with macOS Login Items. **Dim during quiet hours** uses your Mac’s local clock, defaults to 22:00–07:00 at 10%, and returns to the usual brightness when the interval ends. Both are opt-in.
+
+## Troubleshooting
+
+Use the action in the **Timebox** panel when Bluetooth is off, permission is needed, or the Evo is unreachable. Choose **Help…** beside a feed, or select an unhealthy feed in the menu bar’s **Feed Status**, for recovery steps.
+
+In **Settings…**, click **Copy Diagnostics** to copy the build and macOS versions, connection status and transport type, and each feed’s status and last refresh. The report omits chat content, file paths, and Bluetooth names and identifiers.
 
 ## Source
 
 The executable at `Timebox Desk.app/Contents/MacOS/TimeboxDesk` accepts `--counts` to print the combined snapshot, `--source t3|codex|claude` to read a single tool, `--project ID` to filter the result, `--db /path/to/statev2.sqlite` to select a different local T3 database, `--connect` to connect at startup, and `--menu-bar` to start with the window closed.
+
+Run `./tests/check.sh` to test all three feed readers, feed status transitions, blocker pulses, completion checkmarks, connection recovery, and display restoration. The tests use temporary data and a simulated Timebox.
 
 - [RomRider’s Timebox Evo protocol notes](https://github.com/RomRider/node-divoom-timebox-evo/blob/master/PROTOCOL.md) cover Classic serial framing, brightness, and static images.
 - [Timebox Studio](https://github.com/TheMarco/timebox-studio) documents the macOS serial connection and the Bluetooth LE wrapper.

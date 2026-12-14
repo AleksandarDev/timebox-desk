@@ -4,9 +4,9 @@ import IOBluetooth
 
 class DisplayLink: NSObject {
     enum State {
-        case connecting(String)
-        case ready(String)
-        case disconnected(String)
+        case connecting(ConnectionStatus)
+        case ready(String, peripheralID: UUID? = nil)
+        case disconnected(ConnectionIssue)
     }
 
     var onState: ((State) -> Void)?
@@ -23,9 +23,9 @@ class DisplayLink: NSObject {
         onState?(state)
     }
 
-    func timeout(after seconds: Double, _ message: String) {
+    func timeout(after seconds: Double, _ issue: ConnectionIssue) {
         cancelTimeout()
-        let item = DispatchWorkItem { [weak self] in self?.fail(message) }
+        let item = DispatchWorkItem { [weak self] in self?.fail(issue) }
         deadline = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
@@ -35,9 +35,9 @@ class DisplayLink: NSObject {
         deadline = nil
     }
 
-    func fail(_ message: String) {
+    func fail(_ issue: ConnectionIssue) {
         disconnect()
-        report(.disconnected(message))
+        report(.disconnected(issue))
     }
 
     func sent() {
@@ -75,23 +75,23 @@ final class ClassicLink: DisplayLink, IOBluetoothRFCOMMChannelDelegate {
 
     override func connect() {
         guard let device = IOBluetoothDevice(addressString: address), device.isPaired() else {
-            return fail("Pair the Timebox in Bluetooth settings first.")
+            return fail(.pairing)
         }
         self.device = device
-        report(.connecting("Opening the Timebox serial connection…"))
-        timeout(after: 18, "The Timebox didn’t open the serial connection. Power-cycle it or try Bluetooth LE.")
+        report(.connecting(.connecting))
+        timeout(after: 18, .notReachable)
         if let id = channelID(for: device) {
             open(device, channelID: id)
         } else {
             let result = device.performSDPQuery(self, uuids: [service])
-            if result != kIOReturnSuccess { fail("Couldn’t look up the Timebox serial service.") }
+            if result != kIOReturnSuccess { fail(.notReachable) }
         }
     }
 
     @objc func sdpQueryComplete(_ device: IOBluetoothDevice, status: IOReturn) {
         guard self.device === device, channel == nil else { return }
         guard status == kIOReturnSuccess, let id = channelID(for: device) else {
-            return fail("The paired Timebox didn’t advertise a serial port. Try Bluetooth LE.")
+            return fail(.displayService)
         }
         open(device, channelID: id)
     }
@@ -106,7 +106,7 @@ final class ClassicLink: DisplayLink, IOBluetoothRFCOMMChannelDelegate {
     private func open(_ device: IOBluetoothDevice, channelID: BluetoothRFCOMMChannelID) {
         let result = device.openRFCOMMChannelAsync(&channel, withChannelID: channelID, delegate: self)
         if result != kIOReturnSuccess {
-            fail("Couldn’t open the Timebox serial port (\(result)). Try Bluetooth LE.")
+            fail(.notReachable)
         }
     }
 
@@ -124,7 +124,7 @@ final class ClassicLink: DisplayLink, IOBluetoothRFCOMMChannelDelegate {
     func rfcommChannelOpenComplete(_ channel: IOBluetoothRFCOMMChannel!, status: IOReturn) {
         guard let channel, channel === self.channel else { return }
         guard status == kIOReturnSuccess else {
-            return fail("The Timebox serial connection failed (\(status)). Try Bluetooth LE.")
+            return fail(.notReachable)
         }
         cancelTimeout()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak channel] in
@@ -135,45 +135,46 @@ final class ClassicLink: DisplayLink, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelClosed(_ channel: IOBluetoothRFCOMMChannel!) {
         guard let channel, channel === self.channel else { return }
-        fail("The Timebox Bluetooth connection closed.")
+        fail(.lost)
     }
 
     override func send(_ payload: [UInt8]) {
         guard ready, buffer == nil, packet.isEmpty else { return }
         packet = TimeboxProtocol.classic(payload)
         offset = 0
-        timeout(after: 5, "The Timebox serial write timed out.")
+        timeout(after: 5, .transfer)
         writeNext()
     }
 
     private func writeNext() {
-        guard let channel else { return fail("The Timebox Bluetooth connection closed.") }
+        guard let channel else { return fail(.lost) }
         guard offset < packet.count else {
             packet.removeAll()
             sent()
             return
         }
         let mtu = Int(channel.getMTU())
-        guard mtu > 0 else { return fail("The Timebox reported an invalid serial packet size.") }
+        guard mtu > 0 else { return fail(.transfer) }
         let end = min(offset + mtu, packet.count)
         let chunk = packet.subdata(in: offset..<end) as NSData
         offset = end
         buffer = chunk
         let result = channel.writeAsync(UnsafeMutableRawPointer(mutating: chunk.bytes),
                                         length: UInt16(chunk.length), refcon: nil)
-        if result != kIOReturnSuccess { fail("Couldn’t write to the Timebox (\(result)).") }
+        if result != kIOReturnSuccess { fail(.transfer) }
     }
 
     func rfcommChannelWriteComplete(_ channel: IOBluetoothRFCOMMChannel!,
                                     refcon: UnsafeMutableRawPointer!, status: IOReturn) {
         guard let channel, channel === self.channel, buffer != nil else { return }
         buffer = nil
-        guard status == kIOReturnSuccess else { return fail("The Timebox write failed (\(status)).") }
+        guard status == kIOReturnSuccess else { return fail(.transfer) }
         writeNext()
     }
 }
 
 final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDelegate {
+    private let rememberedID: UUID?
     private let service = CBUUID(string: "49535343-FE7D-4AE5-8FA9-9FAFD205E455")
     private let writeID = CBUUID(string: "49535343-8841-43F4-A8D4-ECBE34729BB3")
     private let notifyID = CBUUID(string: "49535343-1E4D-4BD9-BA61-23C647249616")
@@ -187,13 +188,19 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
     private var writeGeneration = UUID()
     private var pendingWrite = false
 
+    init(rememberedID: UUID?) {
+        self.rememberedID = rememberedID
+        super.init()
+    }
+
     override func connect() {
         if CBCentralManager.authorization == .notDetermined {
-            report(.connecting("Allow Bluetooth access when macOS asks."))
+            report(.connecting(.problem(.permission, retrying: false)))
+            timeout(after: 75, .permission)
         } else {
-            report(.connecting("Starting Bluetooth LE…"))
+            report(.connecting(.starting))
+            timeout(after: 22, .bluetoothBusy)
         }
-        timeout(after: 75, "Bluetooth access is still pending. Allow Timebox Desk in Privacy & Security → Bluetooth.")
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
     }
 
@@ -217,18 +224,25 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
         guard central === self.central else { return }
         switch central.state {
         case .poweredOn:
-            report(.connecting("Looking for a nearby Timebox…"))
-            timeout(after: 22, "No Timebox connected over Bluetooth LE. Check power and range, or pair the audio device in Bluetooth settings.")
-            if let connected = central.retrieveConnectedPeripherals(withServices: [service]).first(where: {
-                $0.name?.localizedCaseInsensitiveContains("timebox") == true
-            }) {
-                attach(connected, using: central)
+            let connected = central.retrieveConnectedPeripherals(withServices: [service])
+            let known: CBPeripheral?
+            report(.connecting(.searching))
+            timeout(after: 22, .notReachable)
+            if let rememberedID {
+                known = connected.first(where: { $0.identifier == rememberedID })
+                    ?? central.retrievePeripherals(withIdentifiers: [rememberedID]).first
+            } else {
+                known = connected.first { $0.name?.localizedCaseInsensitiveContains("timebox") == true }
+            }
+            if let known {
+                attach(known, using: central)
             } else {
                 central.scanForPeripherals(withServices: nil)
             }
-        case .poweredOff: fail("Turn on Bluetooth in System Settings.")
-        case .unauthorized: fail("Allow Timebox Desk in System Settings → Privacy & Security → Bluetooth.")
-        case .unsupported: fail("Bluetooth LE is unavailable on this Mac.")
+        case .poweredOff: fail(.poweredOff)
+        case .resetting: fail(.bluetoothBusy)
+        case .unauthorized: fail(.permission)
+        case .unsupported: fail(.unsupported)
         default: break
         }
     }
@@ -236,10 +250,14 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard central === self.central, device == nil else { return }
-        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        guard [advertisedName, peripheral.name].contains(where: {
-            $0?.localizedCaseInsensitiveContains("timebox") == true
-        }) else { return }
+        if let rememberedID {
+            guard peripheral.identifier == rememberedID else { return }
+        } else {
+            let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            guard [advertisedName, peripheral.name].contains(where: {
+                $0?.localizedCaseInsensitiveContains("timebox") == true
+            }) else { return }
+        }
         attach(peripheral, using: central)
     }
 
@@ -247,9 +265,8 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
         central.stopScan()
         device = peripheral
         peripheral.delegate = self
-        report(.connecting("Connecting to \(peripheral.name ?? "Timebox")…"))
-        if peripheral.state == .connected { peripheral.discoverServices([service]) }
-        else { central.connect(peripheral) }
+        report(.connecting(.connecting))
+        central.connect(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -259,27 +276,29 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard central === self.central, peripheral === device else { return }
-        fail(error?.localizedDescription ?? "The Timebox Bluetooth LE connection failed.")
+        fail(.notReachable)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard central === self.central, peripheral === device else { return }
-        fail(error?.localizedDescription ?? "The Timebox Bluetooth LE connection closed.")
+        fail(.lost)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard peripheral === device else { return }
+        if error != nil { return fail(.lost) }
         guard let uart = peripheral.services?.first(where: { $0.uuid == service }) else {
-            return fail("This Timebox didn’t expose the expected display service over Bluetooth LE.")
+            return fail(.displayService)
         }
         peripheral.discoverCharacteristics([writeID, notifyID], for: uart)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard peripheral === device else { return }
+        if error != nil { return fail(.lost) }
         guard let characteristic = service.characteristics?.first(where: { $0.uuid == writeID }),
               characteristic.properties.contains(.writeWithoutResponse) || characteristic.properties.contains(.write) else {
-            return fail("This Timebox’s Bluetooth LE display endpoint is unavailable.")
+            return fail(.displayService)
         }
         writer = characteristic
         withResponse = !characteristic.properties.contains(.writeWithoutResponse)
@@ -288,7 +307,7 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
             peripheral.setNotifyValue(true, for: notify)
         }
         cancelTimeout()
-        report(.ready(peripheral.name ?? "Timebox"))
+        report(.ready(peripheral.name ?? "Timebox", peripheralID: peripheral.identifier))
     }
 
     override func send(_ payload: [UInt8]) {
@@ -296,13 +315,13 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
         sequence &+= 1
         let packet = TimeboxProtocol.ble(payload, sequence: sequence)
         let limit = device.maximumWriteValueLength(for: withResponse ? .withResponse : .withoutResponse)
-        guard limit > 0 else { return fail("The Timebox reported an invalid Bluetooth LE packet size.") }
+        guard limit > 0 else { return fail(.transfer) }
         chunks = stride(from: 0, to: packet.count, by: limit).map { offset in
             packet.subdata(in: offset..<min(offset + limit, packet.count))
         }
         writeGeneration = UUID()
         pendingWrite = true
-        timeout(after: 5, "The Timebox Bluetooth LE write timed out.")
+        timeout(after: 5, .transfer)
         writeNext()
     }
 
@@ -331,7 +350,7 @@ final class LowEnergyLink: DisplayLink, CBCentralManagerDelegate, CBPeripheralDe
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard peripheral === device, characteristic === writer, awaitingResponse else { return }
         awaitingResponse = false
-        if let error { return fail(error.localizedDescription) }
+        if error != nil { return fail(.transfer) }
         writeNext()
     }
 }

@@ -26,8 +26,8 @@ if arguments.contains("--counts") {
                 feed.enable(source, at: now)
                 _ = feed.receive(Result { try reader.read(source) }, source: source, at: now)
             }
-            let stale = feed.staleSources(sources, at: now)
-            if !stale.isEmpty { print("Unavailable: " + stale.map(\.title).joined(separator: ", ")) }
+            let unavailable = sources.map { feed.status($0, at: now) }.filter(\.hasIssue)
+            if !unavailable.isEmpty { print("Unavailable: " + unavailable.map(\.summary).joined(separator: ", ")) }
             guard let snapshot = feed.view(sources: sources, selected: nil, projectID: projectID) else {
                 throw SourceError("No enabled feed could be read.")
             }
@@ -41,7 +41,7 @@ if arguments.contains("--counts") {
     }
 } else {
     let app = NSApplication.shared
-    let delegate = DeskApp(database: database, connectOnLaunch: arguments.contains("--connect"),
+    let delegate = DeskApp(sources: DesktopSources(t3URL: database), connectOnLaunch: arguments.contains("--connect"),
                            startInMenuBar: arguments.contains("--menu-bar"))
     app.delegate = delegate
     app.setActivationPolicy(.regular)

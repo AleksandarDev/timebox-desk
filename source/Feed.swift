@@ -14,6 +14,47 @@ enum FeedMode: String, CaseIterable {
     }
 }
 
+struct FeedStatus: Equatable {
+    enum State: String {
+        case checking = "Checking"
+        case healthy = "Healthy"
+        case missing = "Missing"
+        case stale = "Stale"
+        case incompatible = "Incompatible"
+        case disabled = "Disabled"
+    }
+
+    let source: ThreadSource
+    let state: State
+    var lastRefresh: Date?
+
+    var hasIssue: Bool { state == .missing || state == .stale || state == .incompatible }
+
+    var summary: String { "\(source.title) · \(state.rawValue)" }
+
+    var displayLine: String {
+        let refresh = lastRefresh.map { date in
+            date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
+                           time: .standard)
+        }
+        return summary + " · " + (refresh.map { "Refreshed \($0)" } ?? "Never refreshed")
+    }
+
+    var recoveryGuidance: String? {
+        switch state {
+        case .missing:
+            switch source {
+            case .t3: return "Open T3 Code and start or open a thread so it creates its local data."
+            case .codex: return "Open a chat in Codex Desktop so it creates its local data."
+            case .claude: return "Open a local session in Claude Desktop’s Code tab. Claude chat and cloud sessions are separate."
+            }
+        case .stale: return "Check that the tool can still open its local data, then refresh the feeds."
+        case .incompatible: return "This version of Timebox Desk can’t read the tool’s local format. Check for a Timebox Desk update, or disable this feed."
+        default: return nil
+        }
+    }
+}
+
 struct FeedState {
     static let staleAfter: TimeInterval = 20
     private struct CompletionKey: Hashable {
@@ -25,7 +66,8 @@ struct FeedState {
         var since = Date()
         var snapshot: ThreadSnapshot?
         var lastSuccess: Date?
-        var hasError = false
+        var enabled = true
+        var failure: SourceError.Kind?
         var blockers = BlockerTracker()
         var seenCompletions: [CompletionKey: Date] = [:]
     }
@@ -34,7 +76,7 @@ struct FeedState {
 
     mutating func enable(_ source: ThreadSource, at date: Date) { entries[source] = Entry(since: date) }
 
-    mutating func disable(_ source: ThreadSource) { entries.removeValue(forKey: source) }
+    mutating func disable(_ source: ThreadSource) { entries[source]?.enabled = false }
 
     struct Changes {
         var newBlocker = false
@@ -49,36 +91,52 @@ struct FeedState {
             let recent = date.addingTimeInterval(-120)
             entry.seenCompletions = entry.seenCompletions.filter { $0.value >= recent }
             let earliest = max(entry.lastSuccess?.addingTimeInterval(-5) ?? date, recent)
-            for (threadID, completion) in snapshot.completions where completion.at >= recent && completion.at <= date {
+            for (threadID, completion) in snapshot.completions where completion.at <= date {
+                // T3 timestamps the parent run, which can finish minutes before
+                // the last background task. Only promote an observed transition.
+                let finishedInBackground = entry.snapshot?.backgroundRuns[threadID] == completion.id
+                    && (entry.lastSuccess ?? .distantPast) >= recent
+                let finishedAt = finishedInBackground ? date : completion.at
+                guard finishedAt >= recent else { continue }
                 let key = CompletionKey(thread: threadID, run: completion.id)
                 // A source can finish while another source in the same polling batch
                 // is still loading. Allow one polling interval for that handoff.
-                if entry.lastSuccess != nil, completion.at >= earliest, entry.seenCompletions[key] == nil {
+                if entry.lastSuccess != nil, finishedAt >= earliest, entry.seenCompletions[key] == nil {
                     changes.newCompletion = true
                 }
-                entry.seenCompletions[key] = completion.at
+                entry.seenCompletions[key] = finishedAt
             }
             entry.snapshot = snapshot
             entry.lastSuccess = date
-            entry.hasError = false
+            entry.failure = nil
             changes.newBlocker = entry.blockers.observe(snapshot.requestIDs)
-        case .failure:
-            entry.hasError = true
+        case .failure(let error):
+            entry.failure = (error as? SourceError)?.kind ?? .stale
         }
         entries[source] = entry
         return changes
     }
 
-    func staleSources(_ sources: [ThreadSource], at date: Date) -> [ThreadSource] {
-        sources.filter { source in
-            guard let entry = entries[source] else { return false }
-            if let updated = entry.lastSuccess { return date.timeIntervalSince(updated) >= Self.staleAfter }
-            return entry.hasError || date.timeIntervalSince(entry.since) >= Self.staleAfter
+    func status(_ source: ThreadSource, at date: Date) -> FeedStatus {
+        guard let entry = entries[source], entry.enabled else {
+            return FeedStatus(source: source, state: .disabled, lastRefresh: entries[source]?.lastSuccess)
         }
+        let state: FeedStatus.State
+        switch entry.failure {
+        case .missing: state = .missing
+        case .incompatible: state = .incompatible
+        case .stale: state = .stale
+        case nil:
+            if date.timeIntervalSince(entry.lastSuccess ?? entry.since) >= Self.staleAfter {
+                state = .stale
+            } else {
+                state = entry.lastSuccess == nil ? .checking : .healthy
+            }
+        }
+        return FeedStatus(source: source, state: state, lastRefresh: entry.lastSuccess)
     }
 
     func view(sources: [ThreadSource], selected: ThreadSource?, projectID: String?) -> ThreadSnapshot? {
-        if sources.isEmpty { return ThreadSnapshot() }
         if let selected {
             guard var snapshot = entries[selected]?.snapshot?.scoped(to: projectID) else { return nil }
             for source in sources where source != selected {

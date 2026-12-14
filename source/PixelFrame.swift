@@ -86,6 +86,18 @@ struct PixelFrame: Equatable {
 
     init() {}
 
+    var rgbData: Data {
+        Data(pixels.flatMap { [$0.red, $0.green, $0.blue] })
+    }
+
+    init?(rgbData: Data) {
+        guard rgbData.count == Self.size * Self.size * 3 else { return nil }
+        let bytes = Array(rgbData)
+        pixels = stride(from: 0, to: bytes.count, by: 3).map {
+            Pixel(bytes[$0], bytes[$0 + 1], bytes[$0 + 2])
+        }
+    }
+
     init(imageURL: URL) throws {
         guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
