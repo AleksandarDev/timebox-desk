@@ -36,6 +36,7 @@ struct QuietHours {
 final class PreferencesPanel: NSObject {
     private let defaults: UserDefaults
     private let didChange: () -> Void
+    private let copyDiagnostics: () -> Bool
     private let login = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let loginStatus = NSTextField(wrappingLabelWithString: "")
     private let loginSettings = NSButton(title: "Open Login Items…", target: nil, action: nil)
@@ -45,11 +46,13 @@ final class PreferencesPanel: NSObject {
     private let dim = NSSlider(value: 10, minValue: 5, maxValue: 100, target: nil, action: nil)
     private let dimLabel = NSTextField(labelWithString: "10%")
     private let completionCheckmark = NSButton(checkboxWithTitle: "Show a checkmark when a thread finishes", target: nil, action: nil)
+    private let diagnosticsButton = NSButton(title: "Copy Diagnostics", target: nil, action: nil)
     private var panel: NSPanel?
 
-    init(defaults: UserDefaults, didChange: @escaping () -> Void) {
+    init(defaults: UserDefaults, didChange: @escaping () -> Void, copyDiagnostics: @escaping () -> Bool) {
         self.defaults = defaults
         self.didChange = didChange
+        self.copyDiagnostics = copyDiagnostics
     }
 
     var completionCheckmarkEnabled: Bool {
@@ -96,6 +99,8 @@ final class PreferencesPanel: NSObject {
         dimLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         completionCheckmark.target = self
         completionCheckmark.action = #selector(completionSettingChanged)
+        diagnosticsButton.target = self
+        diagnosticsButton.action = #selector(copySupportReport)
 
         let times = row([NSTextField(labelWithString: "From"), start,
                          NSTextField(labelWithString: "to"), end])
@@ -104,8 +109,10 @@ final class PreferencesPanel: NSObject {
         divider.boxType = .separator
         let displayDivider = NSBox()
         displayDivider.boxType = .separator
+        let diagnosticsDivider = NSBox()
+        diagnosticsDivider.boxType = .separator
         let stack = NSStackView(views: [login, loginStatus, loginSettings, divider, quiet, times, level,
-                                        displayDivider, completionCheckmark])
+                                        displayDivider, completionCheckmark, diagnosticsDivider, diagnosticsButton])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 9
@@ -119,7 +126,8 @@ final class PreferencesPanel: NSObject {
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22),
             loginStatus.widthAnchor.constraint(equalTo: stack.widthAnchor),
             divider.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            displayDivider.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            displayDivider.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            diagnosticsDivider.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
 
@@ -161,6 +169,14 @@ final class PreferencesPanel: NSObject {
 
     @objc private func completionSettingChanged() {
         defaults.set(completionCheckmark.state == .on, forKey: "completionCheckmark.enabled")
+    }
+
+    @objc private func copySupportReport() {
+        guard copyDiagnostics() else { return }
+        diagnosticsButton.title = "Copied"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.diagnosticsButton.title = "Copy Diagnostics"
+        }
     }
 
     private func refreshQuiet() {

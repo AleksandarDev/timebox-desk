@@ -11,9 +11,13 @@ private final class MatrixView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(srgbRed: 0.048, green: 0.063, blue: 0.083, alpha: 1).setFill()
+        NSColor(srgbRed: 0.045, green: 0.055, blue: 0.078, alpha: 1).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 20, yRadius: 20).fill()
-        let inset: CGFloat = 16
+        let rim = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 17, yRadius: 17)
+        NSColor.white.withAlphaComponent(0.10).setStroke()
+        rim.lineWidth = 1
+        rim.stroke()
+        let inset: CGFloat = 19
         let spacing = (bounds.width - 2 * inset) / 16
         for y in 0..<16 {
             for x in 0..<16 {
@@ -31,6 +35,31 @@ private final class MatrixView: NSView {
     }
 }
 
+private final class DeskPanel: NSView {
+    init(_ content: NSView) {
+        super.init(frame: .zero)
+        addSubview(content)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: 15),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -15)
+        ])
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let surface = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+        NSColor.controlBackgroundColor.withAlphaComponent(0.55).setFill()
+        surface.fill()
+        NSColor.separatorColor.withAlphaComponent(0.25).setStroke()
+        surface.lineWidth = 1
+        surface.stroke()
+    }
+}
+
 final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private enum Output: Equatable {
         case brightness(Int)
@@ -45,12 +74,13 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private let logger = Logger(subsystem: "local.timeboxdesk", category: "display")
-    private let settings = UserDefaults.standard
+    private let settings: UserDefaults
     private let t3Queue = DispatchQueue(label: "local.timeboxdesk.t3", qos: .utility)
     private let bluetoothQueue = DispatchQueue(label: "local.timeboxdesk.paired", qos: .userInitiated)
     private let sources: DesktopSources
     private let connectOnLaunch: Bool
     private let startInMenuBar: Bool
+    private let makeLink: (String, UUID?) -> DisplayLink
     private var timer: Timer?
     private var reading = false
     private var counts: ThreadCounts?
@@ -60,16 +90,23 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var slideSource: ThreadSource?
     private var nextSlideAt = Date.distantFuture
     private var displayMenu: DisplayMenu!
-    private lazy var preferences = PreferencesPanel(defaults: settings) { [weak self] in self?.updateDashboard() }
+    private lazy var preferences = PreferencesPanel(
+        defaults: settings,
+        didChange: { [weak self] in self?.updateDashboard() },
+        copyDiagnostics: { [weak self] in self?.copyDiagnostics() ?? false }
+    )
     private var pulseTimer: Timer?
     private var pulseCountdown = 0
     private var completionTimer: Timer?
     private var completionQueued = false
     private var image: PixelFrame?
     private var link: DisplayLink?
-    private var connectionRequested = false
-    private var hasConnected = false
-    private var reconnectAt: Date?
+    private var connectionDevice: String?
+    private var connectionStatus = ConnectionStatus.disconnected
+    private var reconnectTimer: Timer?
+    private var retryDelay: TimeInterval = 3
+    private var sleeping = false
+    private var powerObservers: [NSObjectProtocol] = []
     private var outbox: Output?
     private var lastFrame: PixelFrame?
     private var lastBrightness: Int?
@@ -78,8 +115,13 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var window: NSWindow!
     private let matrix = MatrixView()
-    private let status = NSTextField(wrappingLabelWithString: "")
+    private let status = NSTextField(labelWithString: "")
+    private let connectionMarker = NSImageView()
+    private let connectionGuidance = NSTextField(wrappingLabelWithString: "")
+    private let connectionAction = NSButton()
     private let sourceStatus = NSTextField(wrappingLabelWithString: "")
+    private let feedStatusLabels = ThreadSource.allCases.map { _ in NSTextField(wrappingLabelWithString: "") }
+    private let feedHelpButtons = ThreadSource.allCases.map { _ in NSButton() }
     private let displayMode = NSSegmentedControl(labels: ScreenMode.allCases.map(\.title), trackingMode: .selectOne,
                                                  target: nil, action: nil)
     private let deviceMenu = NSPopUpButton()
@@ -91,17 +133,24 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let values = (0..<3).map { _ in NSTextField(labelWithString: "–") }
     private let attentionLabel = NSTextField(labelWithString: "Needs attention")
 
-    init(database: URL, connectOnLaunch: Bool, startInMenuBar: Bool = false) {
-        sources = DesktopSources(t3URL: database)
+    init(sources: DesktopSources, connectOnLaunch: Bool, startInMenuBar: Bool = false,
+         defaults: UserDefaults = .standard,
+         makeLink: @escaping (String, UUID?) -> DisplayLink = { device, peripheralID in
+             if device == "ble" { return LowEnergyLink(rememberedID: peripheralID) }
+             return ClassicLink(address: device)
+         }) {
+        settings = defaults
+        self.sources = sources
         self.connectOnLaunch = connectOnLaunch
         self.startInMenuBar = startInMenuBar
-        let defaults = UserDefaults.standard
+        self.makeLink = makeLink
         let enabled = Set(ThreadSource.enabled(in: defaults))
         enabledSources = enabled
         let savedMode = defaults.string(forKey: "feedMode").flatMap(FeedMode.init) ?? .combined
         mode = savedMode.source.map { !enabled.contains($0) } == true ? .combined : savedMode
-        brightness = UserDefaults.standard.object(forKey: "brightness") as? Int ?? 45
+        brightness = defaults.object(forKey: "brightness") as? Int ?? 45
         brightness = min(100, max(5, brightness))
+        image = defaults.data(forKey: "displayImage").flatMap { PixelFrame(rgbData: $0) }
         super.init()
     }
 
@@ -109,6 +158,8 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         createMenu()
         createWindow()
         populateDevices([])
+        if let remembered = settings.string(forKey: "device") { selectDevice(remembered) }
+        observePowerChanges()
         for source in orderedSources { feed.enable(source, at: Date()) }
         resetSlideshow()
         updateDashboard()
@@ -125,23 +176,42 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func restoreConnection() {
-        guard !connectionRequested else { return }
-        let saved = settings.string(forKey: "device")
-        if let saved, saved != "ble" {
-            refreshDevices { [weak self] in
-                guard let self, !self.connectionRequested else { return }
-                self.selectDevice(saved)
-                if self.selectedDevice == saved {
-                    self.connectionRequested = true
-                    self.hasConnected = true
-                    self.beginConnection()
-                }
-            }
-        } else if connectOnLaunch || saved == "ble" {
-            connectionRequested = true
-            hasConnected = saved == "ble"
-            beginConnection()
+        guard connectionDevice == nil else { return }
+        if let remembered = settings.string(forKey: "device"),
+           settings.object(forKey: "autoConnectTimebox") as? Bool != false {
+            requestConnection(to: remembered)
+        } else if connectOnLaunch {
+            requestConnection(to: selectedDevice)
         }
+    }
+
+    private func observePowerChanges() {
+        let center = NSWorkspace.shared.notificationCenter
+        powerObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.prepareForSleep()
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.resumeAfterSleep()
+            }
+        ]
+    }
+
+    private func prepareForSleep() {
+        sleeping = true
+        cancelReconnect()
+        releaseLink()
+        stopPulse()
+        stopCheckmark()
+        completionQueued = false
+        if connectionDevice != nil { connectionStatus = .sleeping }
+        updateDashboard()
+    }
+
+    private func resumeAfterSleep() {
+        sleeping = false
+        if let device = connectionDevice { requestConnection(to: device) }
+        tick()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -157,7 +227,11 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        let center = NSWorkspace.shared.notificationCenter
+        for token in powerObservers { center.removeObserver(token) }
+        powerObservers.removeAll()
         timer?.invalidate()
+        cancelReconnect()
         stopPulse()
         stopCheckmark()
         releaseLink()
@@ -171,7 +245,10 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previewCheckmark: { [weak self] in self?.previewCheckmark() },
             selectScreen: { [weak self] in self?.selectScreen($0) },
             selectFeed: { [weak self] in self?.selectMode($0) },
-            toggleSource: { [weak self] in self?.toggleSource($0) }
+            toggleSource: { [weak self] in self?.toggleSource($0) },
+            reconnect: { [weak self] in self?.reconnect() },
+            recoverConnection: { [weak self] in self?.recoverConnection($0) },
+            troubleshootFeed: { [weak self] in self?.showFeedHelp($0) }
         )
         let bar = NSMenu()
         let root = NSMenuItem()
@@ -204,78 +281,110 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showPreferences() { preferences.show() }
 
     private func createWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 696, height: 420),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 746, height: 482),
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "Timebox Desk"
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.backgroundColor = .windowBackgroundColor
+        window.backgroundColor = .clear
+        window.isOpaque = false
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
 
-        let content = NSView()
+        let content = NSVisualEffectView()
+        content.material = .hudWindow
+        content.blendingMode = .behindWindow
         window.contentView = content
 
-        matrix.widthAnchor.constraint(equalToConstant: 256).isActive = true
         matrix.heightAnchor.constraint(equalTo: matrix.widthAnchor).isActive = true
         matrix.setAccessibilityLabel("16 by 16 Timebox preview")
-        let preview = NSTextField(labelWithString: "Display preview")
-        preview.font = .systemFont(ofSize: 12, weight: .medium)
-        preview.textColor = .secondaryLabelColor
-        let left = vertical([matrix, preview], spacing: 9, alignment: .centerX)
 
-        displayMode.selectedSegment = 0
+        let savedScreen = ScreenMode(rawValue: settings.integer(forKey: "screenMode")) ?? .counts
+        displayMode.selectedSegment = image == nil ? ScreenMode.counts.rawValue : savedScreen.rawValue
         displayMode.target = self
         displayMode.action = #selector(modeChanged)
-        displayMode.setEnabled(false, forSegment: ScreenMode.image.rawValue)
+        displayMode.setEnabled(image != nil, forSegment: ScreenMode.image.rawValue)
         displayMode.setAccessibilityLabel("Display source")
         let openImage = button("Choose Image…", action: #selector(chooseImage))
-        let sources = horizontal([displayMode, openImage], spacing: 9)
 
         sourceMenu.setAccessibilityLabel("Thread feed")
         sourceMenu.target = self
         sourceMenu.action = #selector(modeSelectionChanged)
         populateFeedModes()
-        let filters = horizontal([NSTextField(labelWithString: "Feed"), sourceMenu], spacing: 7)
+        let feedHeader = horizontal([sectionTitle("Feeds"), NSView(), sourceMenu], spacing: 8)
 
         attentionLabel.toolTip = "Unread results and threads waiting for your approval or input"
-        let rows = [
-            countRow(NSTextField(labelWithString: "In progress"), color: .running, value: values[0]),
-            countRow(attentionLabel, color: .attention, value: values[1]),
-            countRow(NSTextField(labelWithString: "Done, unsettled"), color: .unsettled, value: values[2])
+        let tiles = [
+            countTile(NSTextField(labelWithString: "In progress"), color: .running, value: values[0]),
+            countTile(attentionLabel, color: .attention, value: values[1]),
+            countTile(NSTextField(labelWithString: "Done, unsettled"), color: .unsettled, value: values[2])
         ]
-        let legend = vertical(rows, spacing: 7)
-        pinWidths(rows, to: legend)
-        sourceStatus.font = .systemFont(ofSize: 11)
+        let legend = horizontal(tiles, spacing: 12)
+        legend.distribution = .fillEqually
+        legend.alignment = .top
+        sourceStatus.font = .systemFont(ofSize: 11, weight: .medium)
         sourceStatus.textColor = .secondaryLabelColor
-        sourceStatus.stringValue = "Reading thread feeds…"
+        let rows = feedStatusLabels.enumerated().map { index, label in
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = .secondaryLabelColor
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let help = feedHelpButtons[index]
+            help.title = "Help…"
+            help.bezelStyle = .rounded
+            help.controlSize = .small
+            help.target = self
+            help.action = #selector(feedHelpClicked(_:))
+            help.tag = index
+            help.setAccessibilityLabel("Troubleshoot \(ThreadSource.allCases[index].title)")
+            return horizontal([label, NSView(), help], spacing: 7)
+        }
+        let feedStatuses = vertical(rows, spacing: 6)
+        pinWidths(rows, to: feedStatuses)
+        let feedDivider = separator()
+        let feedContent = vertical([feedHeader, legend, sourceStatus, feedDivider, feedStatuses], spacing: 11)
+        pinWidths([feedHeader, legend, sourceStatus, feedDivider, feedStatuses], to: feedContent)
 
         deviceMenu.setAccessibilityLabel("Bluetooth connection")
+        deviceMenu.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         deviceMenu.target = self
         deviceMenu.action = #selector(deviceChanged)
         refreshButton.target = self
         refreshButton.action = #selector(refreshClicked)
+        refreshButton.toolTip = "Refresh paired Timeboxes"
+        refreshButton.setAccessibilityLabel("Refresh paired Timeboxes")
         connectButton.target = self
         connectButton.action = #selector(toggleConnection)
         connectButton.bezelStyle = .rounded
         connectButton.keyEquivalent = "\r"
-        let devices = horizontal([deviceMenu, refreshButton, connectButton], spacing: 7)
+        let devices = horizontal([deviceMenu, refreshButton, NSView(), connectButton], spacing: 8)
 
-        status.font = .systemFont(ofSize: 11)
+        status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
-        status.stringValue = "Connect over Bluetooth LE or choose a paired Timebox."
-        let bluetooth = button("Bluetooth Settings…", action: #selector(openBluetoothSettings))
-        let settingsButton = button("Settings…", action: #selector(showPreferences))
-        let setup = horizontal([bluetooth, settingsButton], spacing: 8)
+        status.lineBreakMode = .byTruncatingTail
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        connectionMarker.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)
+        connectionMarker.widthAnchor.constraint(equalToConstant: 9).isActive = true
+        connectionMarker.heightAnchor.constraint(equalTo: connectionMarker.widthAnchor).isActive = true
+        let connectionStatusRow = horizontal([connectionMarker, status], spacing: 7)
+        connectionStatusRow.distribution = .fill
+        connectionGuidance.font = .systemFont(ofSize: 11)
+        connectionGuidance.textColor = .secondaryLabelColor
+        connectionAction.target = self
+        connectionAction.action = #selector(performConnectionAction)
+        connectionAction.bezelStyle = .rounded
+        connectionAction.controlSize = .small
+        let connectionContent = vertical([sectionTitle("Timebox"), connectionStatusRow, devices,
+                                          connectionGuidance, connectionAction], spacing: 6)
+        pinWidths([connectionStatusRow, devices, connectionGuidance], to: connectionContent)
 
         brightnessSlider.target = self
         brightnessSlider.action = #selector(brightnessChanged)
         brightnessSlider.isContinuous = true
         brightnessSlider.integerValue = brightness
         brightnessSlider.setAccessibilityLabel("Timebox brightness")
-        brightnessSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 126).isActive = true
+        brightnessSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
         brightnessText.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         brightnessText.stringValue = "\(brightness)%"
         brightnessText.widthAnchor.constraint(equalToConstant: 38).isActive = true
@@ -283,36 +392,56 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         brightnessLabel.font = .systemFont(ofSize: 12, weight: .medium)
         let brightnessRow = horizontal([brightnessLabel, brightnessSlider, brightnessText], spacing: 10)
 
-        let divider = separator()
-        let right = vertical([sources, filters, legend, sourceStatus, divider, devices, status, setup, brightnessRow],
-                             spacing: 9)
-        pinWidths([legend, divider, status, sourceStatus, brightnessRow], to: right)
-        let body = horizontal([left, right], spacing: 24)
-        body.alignment = .top
-        content.addSubview(body)
-        body.translatesAutoresizingMaskIntoConstraints = false
+        let previewDivider = separator()
+        let preview = vertical([sectionTitle("Display preview"), matrix, displayMode, openImage, previewDivider, brightnessRow],
+                               spacing: 11)
+        pinWidths([matrix, displayMode, previewDivider, brightnessRow], to: preview)
+        let left = DeskPanel(preview)
+        left.widthAnchor.constraint(equalToConstant: 278).isActive = true
+
+        let settingsButton = button("Settings…", action: #selector(showPreferences))
+        let connectionPanel = DeskPanel(connectionContent)
+        let feedPanel = DeskPanel(feedContent)
+        let right = vertical([connectionPanel, feedPanel], spacing: 12)
+        pinWidths([connectionPanel, feedPanel], to: right)
+        for view in [left, right, settingsButton] {
+            content.addSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+        }
         let belowTitleBar = (window.contentLayoutGuide as? NSLayoutGuide)?.topAnchor ?? content.safeAreaLayoutGuide.topAnchor
+        let alignSettingsWithPreview = settingsButton.bottomAnchor.constraint(equalTo: left.bottomAnchor)
+        alignSettingsWithPreview.priority = .defaultLow
         NSLayoutConstraint.activate([
-            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            body.topAnchor.constraint(equalTo: belowTitleBar, constant: 17),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20)
+            left.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+            left.topAnchor.constraint(equalTo: belowTitleBar, constant: 12),
+            right.leadingAnchor.constraint(equalTo: left.trailingAnchor, constant: 16),
+            right.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            right.topAnchor.constraint(equalTo: left.topAnchor),
+            settingsButton.leadingAnchor.constraint(equalTo: right.leadingAnchor),
+            settingsButton.topAnchor.constraint(greaterThanOrEqualTo: right.bottomAnchor, constant: 12),
+            settingsButton.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
+            alignSettingsWithPreview
         ])
     }
 
-    private func countRow(_ title: NSTextField, color: Pixel, value: NSTextField) -> NSStackView {
+    private func sectionTitle(_ title: String) -> NSTextField {
+        let field = NSTextField(labelWithString: title)
+        field.font = .systemFont(ofSize: 14, weight: .semibold)
+        return field
+    }
+
+    private func countTile(_ title: NSTextField, color: Pixel, value: NSTextField) -> NSStackView {
         let dot = NSView()
         dot.wantsLayer = true
         dot.layer?.backgroundColor = color.color.cgColor
         dot.layer?.cornerRadius = 4
-        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
         dot.heightAnchor.constraint(equalTo: dot.widthAnchor).isActive = true
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        value.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+        title.font = .systemFont(ofSize: 11, weight: .medium)
+        title.textColor = .secondaryLabelColor
+        value.font = .monospacedDigitSystemFont(ofSize: 26, weight: .semibold)
         value.setAccessibilityLabel(title.stringValue + " count")
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return horizontal([dot, title, spacer, value], spacing: 8)
+        return vertical([horizontal([dot, title], spacing: 5), value], spacing: 3)
     }
 
     private func button(_ title: String, action: Selector) -> NSButton {
@@ -337,6 +466,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = alignment
+        stack.distribution = .fill
         stack.spacing = spacing
         return stack
     }
@@ -365,6 +495,12 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.representedObject = paired.address
             deviceMenu.menu?.addItem(item)
         }
+        if let remembered = settings.string(forKey: "device"), remembered != "ble",
+           !devices.contains(where: { $0.address == remembered }) {
+            let item = NSMenuItem(title: "Remembered Timebox", action: nil, keyEquivalent: "")
+            item.representedObject = remembered
+            deviceMenu.menu?.addItem(item)
+        }
         selectDevice(previous)
     }
 
@@ -383,43 +519,91 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func refreshClicked() {
-        if link == nil {
-            status.stringValue = "Checking for paired Timeboxes…"
-        }
-        refreshDevices { [weak self] in
-            guard let self, !self.connectionRequested else { return }
-            self.status.stringValue = self.deviceMenu.numberOfItems > 1
-                ? "Select the paired Timebox or connect over Bluetooth LE."
-                : "No paired Timebox found. Bluetooth LE can connect directly."
-        }
+        refreshDevices {}
     }
 
     @objc private func deviceChanged() {
-        if connectionRequested { stopConnection() }
+        if connectionDevice != nil { stopConnection() }
     }
 
-    @objc private func openBluetoothSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") else { return }
-        NSWorkspace.shared.open(url)
+    @objc private func performConnectionAction() {
+        if let action = connectionStatus.issue?.action { recoverConnection(action) }
     }
 
-    @objc private func toggleConnection() {
-        if connectionRequested { stopConnection() }
-        else {
-            connectionRequested = true
-            hasConnected = false
-            beginConnection()
+    private func recoverConnection(_ action: ConnectionAction) {
+        switch action {
+        case .reconnect:
+            reconnect()
+        case .bluetoothSettings:
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
+        case .bluetoothPrivacy:
+            let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth")!
+            if !NSWorkspace.shared.open(pane) {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")!)
+            }
         }
     }
 
+    @objc private func feedHelpClicked(_ sender: NSButton) {
+        showFeedHelp(ThreadSource.allCases[sender.tag])
+    }
+
+    private func showFeedHelp(_ source: ThreadSource) {
+        let health = feed.status(source, at: Date())
+        guard let guidance = health.recoveryGuidance, window.attachedSheet == nil else { return }
+        if !window.isVisible { showWindow() }
+        let alert = NSAlert()
+        alert.messageText = health.summary
+        alert.informativeText = guidance
+        alert.addButton(withTitle: health.state == .incompatible ? "Disable Feed" : "Refresh Feeds")
+        alert.addButton(withTitle: "Done")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            if health.state == .incompatible {
+                if self.enabledSources.contains(source) { self.toggleSource(source) }
+            } else {
+                self.readCounts()
+            }
+        }
+    }
+
+    private func copyDiagnostics() -> Bool {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let now = Date()
+        let report = DeskDiagnostics.report(
+            version: version + (build.map { " (\($0))" } ?? ""),
+            os: ProcessInfo.processInfo.operatingSystemVersion,
+            usingBLE: (connectionDevice ?? selectedDevice) == "ble",
+            connection: connectionStatus, feeds: ThreadSource.allCases.map { feed.status($0, at: now) }
+        )
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        return clipboard.setString(report, forType: .string)
+    }
+
+    @objc private func toggleConnection() {
+        if connectionDevice == nil { requestConnection(to: selectedDevice) }
+        else { stopConnection() }
+    }
+
+    private func reconnect() {
+        requestConnection(to: connectionDevice ?? selectedDevice)
+    }
+
+    private func requestConnection(to device: String) {
+        connectionDevice = device
+        retryDelay = 3
+        beginConnection()
+    }
+
     private func stopConnection() {
-        connectionRequested = false
-        hasConnected = false
-        reconnectAt = nil
-        settings.removeObject(forKey: "device")
+        connectionDevice = nil
+        cancelReconnect()
+        settings.set(false, forKey: "autoConnectTimebox")
         releaseLink()
         connectButton.title = "Connect"
-        status.stringValue = "Disconnected"
+        connectionStatus = .disconnected
         updateDashboard()
     }
 
@@ -434,37 +618,55 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func beginConnection() {
-        let key = selectedDevice
-        let transport: DisplayLink = key == "ble" ? LowEnergyLink() : ClassicLink(address: key)
+        cancelReconnect()
+        guard !sleeping, let key = connectionDevice else { return }
         releaseLink()
-        reconnectAt = nil
+        let peripheralID = settings.string(forKey: "blePeripheralID").flatMap(UUID.init(uuidString:))
+        let transport = makeLink(key, peripheralID)
         connectButton.title = "Disconnect"
         link = transport
         transport.onState = { [weak self] state in self?.handleState(state, device: key) }
         transport.onSent = { [weak self] in self?.sentOutput() }
+        connectionStatus = .starting
+        updateDashboard()
         transport.connect()
+    }
+
+    private func scheduleReconnect() {
+        cancelReconnect()
+        let timer = Timer(timeInterval: retryDelay, repeats: false) { [weak self] _ in self?.beginConnection() }
+        retryDelay = min(retryDelay * 2, 30)
+        reconnectTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func cancelReconnect() {
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
     }
 
     private func handleState(_ state: DisplayLink.State, device: String) {
         switch state {
-        case .connecting(let message):
-            status.stringValue = message
-            logger.info("\(message, privacy: .public)")
-        case .ready(let name):
-            hasConnected = true
+        case .connecting(let state):
+            connectionStatus = state
+            logger.info("\(state.title, privacy: .public)")
+        case .ready(let name, let peripheralID):
+            retryDelay = 3
+            if let peripheralID { settings.set(peripheralID.uuidString, forKey: "blePeripheralID") }
             settings.set(device, forKey: "device")
-            status.stringValue = "Connected to \(name)."
+            settings.set(true, forKey: "autoConnectTimebox")
+            connectionStatus = .connected(name)
             logger.notice("Connected to \(name, privacy: .public)")
-        case .disconnected(let message):
+        case .disconnected(let issue):
             releaseLink()
-            logger.notice("\(message, privacy: .public)")
-            if connectionRequested && hasConnected {
-                reconnectAt = Date().addingTimeInterval(10)
-                status.stringValue = "\(message) Retrying…"
+            logger.notice("\(issue.rawValue, privacy: .public)")
+            let retrying = issue.retryable && connectionDevice != nil && !sleeping
+            connectionStatus = .problem(issue, retrying: retrying)
+            if retrying {
+                scheduleReconnect()
             } else {
-                connectionRequested = false
+                connectionDevice = nil
                 connectButton.title = "Connect"
-                status.stringValue = message
             }
         }
         updateDashboard()
@@ -477,6 +679,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var displayedSource: ThreadSource? { mode == .slideshow ? slideSource : mode.source }
 
     private func tick() {
+        guard !sleeping else { return }
         let now = Date()
         if mode == .slideshow, now >= nextSlideAt {
             let sources = orderedSources
@@ -489,7 +692,6 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         updateDashboard()
         readCounts()
-        if connectionRequested, let retry = reconnectAt, retry <= now { beginConnection() }
     }
 
     private func readCounts() {
@@ -505,6 +707,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func receiveCounts(_ results: [(ThreadSource, Result<ThreadSnapshot, Error>)]) {
         reading = false
+        guard !sleeping else { return }
         let now = Date()
         var newBlocker = false
         var newCompletion = false
@@ -532,29 +735,40 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var details: [String] = []
         if blocked > 0 { details.append("\(blocked) blocked") }
         if elsewhere > 0 { details.append("\(elsewhere) elsewhere") }
-        attentionLabel.stringValue = details.isEmpty
-            ? "Needs attention"
-            : "Needs attention (\(details.joined(separator: " · ")))"
         if blocked == 0 && elsewhere == 0 { stopPulse() }
         let numbers = [counts?.running, counts?.attention, counts?.unsettled]
         for (label, count) in zip(values, numbers) { label.stringValue = count.map(String.init) ?? "–" }
 
-        let stale = feed.staleSources(displayedSource.map { [$0] } ?? sources, at: now)
-        if sources.isEmpty {
-            sourceStatus.stringValue = "No sources enabled"
-        } else if !stale.isEmpty {
-            sourceStatus.stringValue = "Stale · " + stale.map(\.title).joined(separator: ", ")
-        } else if snapshot == nil {
-            sourceStatus.stringValue = "Reading thread feeds…"
-        } else if let displayedSource {
-            let prefix = mode == .slideshow ? "Slideshow · " : ""
-            sourceStatus.stringValue = prefix + displayedSource.statusLabel
-        } else {
-            sourceStatus.stringValue = "Combined · \(sources.count) \(sources.count == 1 ? "tool" : "tools")"
+        let statuses = ThreadSource.allCases.map { feed.status($0, at: now) }
+        for (index, feedStatus) in statuses.enumerated() {
+            feedStatusLabels[index].stringValue = feedStatus.displayLine
+            feedHelpButtons[index].isHidden = !feedStatus.hasIssue
         }
-        let health = TrayHealth(disconnected: link?.ready != true, staleSources: stale)
+        let displayed = displayedSource.map { [$0] } ?? sources
+        let displayedStatuses = statuses.filter { displayed.contains($0.source) }
+        let issues = displayedStatuses.filter(\.hasIssue)
+        let healthy = displayedStatuses.filter { $0.state == .healthy }.count
+        if sources.isEmpty {
+            details.append("No sources enabled")
+        } else if mode == .slideshow, let displayedSource {
+            details.append("Showing \(displayedSource.title)")
+        } else if mode == .combined && healthy < sources.count {
+            details.append("\(healthy) of \(sources.count) feeds healthy")
+        }
+        sourceStatus.stringValue = details.joined(separator: " · ")
+        sourceStatus.isHidden = details.isEmpty
+        status.stringValue = connectionStatus.title
+        status.toolTip = status.stringValue
+        let connectionIssue = connectionStatus.issue
+        connectionMarker.contentTintColor = connectionStatus.isConnected ? .systemGreen
+            : (connectionIssue == nil ? .tertiaryLabelColor : .systemOrange)
+        connectionGuidance.stringValue = connectionIssue?.guidance ?? ""
+        connectionGuidance.isHidden = connectionIssue == nil
+        connectionAction.title = connectionIssue?.action.title ?? ""
+        connectionAction.isHidden = connectionIssue == nil
+        let health = TrayHealth(connection: connectionStatus, feedIssues: issues)
         displayMenu.update(screen: screen, hasImage: image != nil, feed: mode, page: slideSource,
-                           enabled: enabledSources, health: health, blocked: blocked + elsewhere)
+                           enabled: enabledSources, feedStatuses: statuses, health: health, blocked: blocked + elsewhere)
         refreshBrightnessLabel(now)
         showCheckmarkIfReady()
         updateFrame()
@@ -668,6 +882,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func modeChanged() {
+        settings.set(screen.rawValue, forKey: "screenMode")
         if screen != .counts { stopPulse() }
         updateDashboard()
     }
@@ -680,7 +895,9 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
             do {
-                self.image = try PixelFrame(imageURL: url)
+                let frame = try PixelFrame(imageURL: url)
+                self.settings.set(frame.rgbData, forKey: "displayImage")
+                self.image = frame
                 self.displayMode.setEnabled(true, forSegment: ScreenMode.image.rawValue)
                 self.selectScreen(.image)
             } catch {
