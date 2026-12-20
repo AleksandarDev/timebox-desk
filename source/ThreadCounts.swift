@@ -154,7 +154,8 @@ struct ThreadReader {
     // The turn item projection can outlive the parent run. Match T3's partial
     // index so polling never needs to scan the entire tool history.
     private static let backgroundThreads = """
-        SELECT DISTINCT i.thread_id
+        SELECT i.thread_id, CASE WHEN i.type = 'subagent'
+            THEN json_extract(i.payload_json, '$.childThreadId') END AS child_id, i.status
         FROM orchestration_v2_projection_turn_items i
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = i.run_id
         WHERE i.type IN ('command_execution', 'dynamic_tool', 'subagent')
@@ -167,7 +168,7 @@ struct ThreadReader {
     // T3's latest executed run is ordered by actual completion, since a held run
     // can execute after a run with a higher ordinal.
     private static func query(hasTurnItems: Bool) -> String {
-        let background = hasTurnItems ? backgroundThreads : "SELECT NULL WHERE 0"
+        let background = hasTurnItems ? backgroundThreads : "SELECT NULL, NULL, NULL WHERE 0"
         return """
         WITH RECURSIVE listed AS MATERIALIZED (
           SELECT t.thread_id, t.title, p.title AS project, p.project_id, t.updated_at,
@@ -210,11 +211,22 @@ struct ThreadReader {
               OR COALESCE(julianday(request.created_at) > julianday(t.snoozed_at), 1)
             )
           GROUP BY t.thread_id
-        ), background(thread_id) AS MATERIALIZED (
+        ), items(thread_id, child_id, status) AS MATERIALIZED (
           \(background)
+        ), background AS (
+          SELECT thread_id, MAX(child_id IS NULL) AS own_work FROM items GROUP BY thread_id
+        ), workers(thread_id) AS (
+          -- Provider-native children may have no run. App-owned children can
+          -- appear in both projections, so union their IDs before counting.
+          SELECT child_id FROM items WHERE child_id IS NOT NULL AND status = 'running'
+          UNION
+          SELECT thread_id FROM orchestration_v2_projection_runs
+          -- Match the active-run partial index, excluding queued and waiting workers.
+          WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND status IN ('preparing', 'starting', 'running')
         ), facts AS (
           SELECT t.*, r.status, r.run_id, r.completed_at, pending.requests,
-                 background.thread_id IS NOT NULL AS working,
+                 background.thread_id IS NOT NULL AS working, background.own_work,
                  COALESCE(pending.newest, r.completed_at, r.requested_at, t.updated_at) AS activity,
                  EXISTS (
                    SELECT 1 FROM orchestration_v2_projection_runs queued
@@ -243,7 +255,7 @@ struct ThreadReader {
               OR (queued AND (status IS NULL OR status = 'completed')) THEN 'running'
             WHEN settled_override = 'settled'
               OR (settled_at IS NOT NULL AND settled_override IS NOT 'active') THEN NULL
-            WHEN status = 'completed' AND working THEN 'running'
+            WHEN status = 'completed' AND working THEN CASE WHEN own_work THEN 'running' END
             WHEN status IN ('completed', 'failed') AND completed_at IS NOT NULL THEN
               CASE WHEN visited IS NULL OR julianday(completed_at) > julianday(visited)
                 THEN 'attention' ELSE 'unsettled' END
@@ -252,8 +264,21 @@ struct ThreadReader {
             THEN CAST(strftime('%s', completed_at) AS REAL) END AS completion_time
           FROM facts
         )
-        SELECT thread_id, title, project, bucket, status, requests, project_id, run_id, completion_time, working
-        FROM bucketed WHERE bucket IS NOT NULL OR completion_time >= unixepoch('now', '-3 minutes')
+        SELECT thread_id, title, project, bucket, status, requests, project_id, run_id, completion_time, working, activity
+        FROM bucketed WHERE bucket IS NOT NULL OR (working AND status = 'completed')
+          OR completion_time >= unixepoch('now', '-3 minutes')
+        UNION ALL
+        SELECT c.thread_id, c.title, root.project, 'running', 'running', NULL, root.project_id,
+               NULL, NULL, 0, c.updated_at
+        FROM workers w
+        JOIN orchestration_v2_projection_threads c ON c.thread_id = w.thread_id
+        JOIN listed root ON root.thread_id = COALESCE(json_extract(c.payload_json, '$.lineage.rootThreadId'),
+                                                       json_extract(c.payload_json, '$.lineage.parentThreadId'))
+        WHERE c.archived_at IS NULL AND c.deleted_at IS NULL AND NOT root.snoozed
+          AND json_extract(c.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          AND json_type(c.payload_json, '$.delegatedFrom') IS NOT 'object'
+          AND json_extract(c.payload_json, '$.handoff.state') IS NOT 'departed'
+          AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.thread_id = c.thread_id)
         ORDER BY activity DESC, thread_id;
         """
     }

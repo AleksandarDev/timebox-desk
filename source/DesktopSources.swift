@@ -76,18 +76,13 @@ final class CodexDesktopReader {
         let cutoff = Date().addingTimeInterval(-3600)
         try database.read(Self.query) { row in
             guard let id = row[0], let title = row[1] else { return }
-            let project: DisplayProject
-            if let projectID = row[7], let name = row[8] {
-                project = DisplayProject(id: projectID, title: name, folder: workspaces.hints[id])
-            } else {
-                project = projectForFolder(workspaces.hints[id] ?? row[2])
-            }
-            projects[project.id] = project
+            let subagent = row[9] == "1"
             let updated = Date(timeIntervalSince1970: row[4].flatMap(Double.init) ?? 0)
             let published = row[6] != nil
             let path = row[3] ?? ""
             let file = Rollout(path)
             let fresh = updated >= cutoff || (file?.modified ?? .distantPast) >= cutoff
+            if subagent && (!appRunning || !fresh) { return }
             var turn: CodexTurn?
             if fresh || !published {
                 if let file {
@@ -97,6 +92,17 @@ final class CodexDesktopReader {
                     turn = CodexTurn.indexed(id, history: history)?.turn
                 }
             }
+            // Child turns contribute only while working. Their results and
+            // approvals belong to the parent, including after a follow-up.
+            if subagent && (turn?.status != "running" || turn?.waiting.isEmpty != true) { return }
+            let folder = row[10].flatMap { workspaces.hints[$0] } ?? workspaces.hints[id]
+            let project: DisplayProject
+            if let projectID = row[7], let name = row[8] {
+                project = DisplayProject(id: projectID, title: name, folder: folder)
+            } else {
+                project = projectForFolder(folder ?? row[2])
+            }
+            projects[project.id] = project
             if let completion = turn?.completion {
                 snapshot.completions[id] = completion
             }
@@ -171,15 +177,23 @@ final class CodexDesktopReader {
     }
 
     private static let query = """
-    SELECT t.id, COALESCE(NULLIF(t.name, ''), t.title), t.cwd, t.rollout_path,
-           t.updated_at, r.first_unread_turn, r.last_published_turn, p.id, p.name
-    FROM threads t
+    WITH desktop AS (
+        SELECT id, CASE WHEN json_valid(source) THEN
+            json_extract(source, '$.subagent.thread_spawn.parent_thread_id') END AS parent_id
+        FROM threads
+        WHERE archived = 0 AND attached_thread_parent_id IS NULL
+          AND thread_source IS NOT 'guardian_review'
+          AND (originator = 'Codex Desktop' COLLATE NOCASE OR originator = 'codex_work_desktop' COLLATE NOCASE)
+    )
+    SELECT t.id, COALESCE(NULLIF(t.name, ''), t.title), COALESCE(parent.cwd, t.cwd), t.rollout_path,
+           t.updated_at, r.first_unread_turn, r.last_published_turn, p.id, p.name,
+           (t.thread_source IS 'subagent' OR d.parent_id IS NOT NULL), d.parent_id
+    FROM desktop d
+    JOIN threads t ON t.id = d.id
+    LEFT JOIN threads parent ON parent.id = d.parent_id
     LEFT JOIN thread_read_receipts r ON r.thread_id = t.id
-    LEFT JOIN projects p ON p.id = t.project_id
-    WHERE t.archived = 0 AND t.attached_thread_parent_id IS NULL
-      AND COALESCE(t.thread_source, '') NOT IN ('subagent', 'guardian_review')
-      AND t.source NOT LIKE '{"subagent"%'
-      AND (t.originator = 'Codex Desktop' COLLATE NOCASE OR t.originator = 'codex_work_desktop' COLLATE NOCASE)
+    LEFT JOIN projects p ON p.id = COALESCE(parent.project_id, t.project_id)
+    WHERE t.source NOT LIKE '{"subagent"%' OR d.parent_id IS NOT NULL
     ORDER BY t.updated_at DESC, t.id;
     """
 }
@@ -360,6 +374,11 @@ final class ClaudeDesktopReader {
         let statusUpdatedAt: Double
     }
 
+    private struct Subagent: Decodable {
+        let toolUseId: String
+        let finished: Bool?
+    }
+
     let root: URL
     private let runtimeRoot: URL
     private var cache: [URL: CacheEntry] = [:]
@@ -389,6 +408,30 @@ final class ClaudeDesktopReader {
             sessions[worker.hostSessionId] = worker
         }
         return sessions
+    }
+
+    // Claude stores one metadata file per agent beside the CLI transcript.
+    // Older versions left unfinished files behind, so limit these to the current turn.
+    private func runningSubagents(_ session: Session) -> Set<String> {
+        guard let start = session.latestUserFrameAt, let cwd = session.cwd, cwd.hasPrefix("/"),
+              let id = session.cliSessionId, !id.isEmpty, id != ".", id != "..", !id.contains("/") else { return [] }
+        let folder = cwd.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "-", options: .regularExpression)
+        let directory = runtimeRoot.deletingLastPathComponent().appendingPathComponent("projects")
+            .appendingPathComponent(folder).appendingPathComponent(id).appendingPathComponent("subagents")
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+            else { return [] }
+        let decoder = JSONDecoder()
+        var active = Set<String>()
+        for file in files where file.lastPathComponent.hasPrefix("agent-") && file.lastPathComponent.hasSuffix(".meta.json") {
+            guard let facts = try? file.resourceValues(forKeys: keys), facts.isRegularFile == true,
+                  facts.isSymbolicLink != true, let modified = facts.contentModificationDate,
+                  modified.timeIntervalSince1970 * 1_000 >= start,
+                  let data = try? Data(contentsOf: file),
+                  let agent = try? decoder.decode(Subagent.self, from: data), agent.finished != true else { continue }
+            active.insert(agent.toolUseId)
+        }
+        return active
     }
 
     func read(appRunning: Bool) throws -> ThreadSnapshot {
@@ -485,6 +528,13 @@ final class ClaudeDesktopReader {
             let status = bucket == .running ? "running" : "completed"
             snapshot.append(DisplayThread(id: session.sessionId, title: title, project: project.title, projectID: project.id,
                                           bucket: bucket, runStatus: status, requests: requests, source: .claude))
+            if bucket == .running {
+                for key in runningSubagents(session) {
+                    snapshot.append(DisplayThread(id: "\(session.sessionId)/\(key)", title: title, project: project.title,
+                                                  projectID: project.id, bucket: .running, runStatus: "running",
+                                                  requests: [], source: .claude))
+                }
+            }
         }
         snapshot.projects = orderedProjects(projects)
         return snapshot

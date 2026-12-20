@@ -8,7 +8,7 @@ extension FeedHealthChecks {
         try checkCodex(fixtures, reader)
         try checkClaude(fixtures, reader)
         try checkT3(fixtures, reader)
-        print("Passed long and indexed Codex turns, async questions, Claude workers and history, and T3 background work.")
+        print("Passed active subagents across all feeds, Codex turns and questions, Claude workers and T3 background work.")
     }
 
     private static func checkCodex(_ f: FeedFixtures, _ reader: DesktopSources) throws {
@@ -69,7 +69,32 @@ extension FeedHealthChecks {
             UPDATE threads SET thread_source = 'subagent' WHERE id = 'reviewed';
             """, on: f.codex)
         snapshot = try reader.read(.codex)
+        precondition(snapshot.counts == ThreadCounts(running: 1) && snapshot.completions.isEmpty)
+        try f.writeCodex("reviewed", events: [start, question, accepted])
+        snapshot = try reader.read(.codex)
+        precondition(snapshot.counts == ThreadCounts() && snapshot.requestIDs.isEmpty)
+        try f.writeCodex("reviewed", events: [start, complete])
+        snapshot = try reader.read(.codex)
         precondition(snapshot.counts == ThreadCounts() && snapshot.completions.isEmpty)
+
+        try f.execute("""
+            UPDATE threads SET originator = 'Codex Desktop' WHERE id = 'working';
+            UPDATE threads SET project_id = NULL, thread_source = NULL,
+                source = '{"subagent":{"thread_spawn":{"parent_thread_id":"working"}}}' WHERE id = 'reviewed';
+            UPDATE threads SET attached_thread_parent_id = NULL, thread_source = 'guardian_review'
+                WHERE id = 'finishing';
+            """, on: f.codex)
+        try f.writeCodex("reviewed", events: [start])
+        try f.writeCodex("finishing", events: [start])
+        snapshot = try reader.read(.codex)
+        precondition(snapshot.counts == ThreadCounts(running: 2))
+        precondition(snapshot.scoped(to: "project").counts.running == 2)
+        var feed = FeedState()
+        _ = feed.receive(.success(snapshot), source: .codex, at: f.now)
+        precondition(feed.view(sources: [.codex], selected: nil, projectID: "codex/project")?.counts.running == 2)
+        try f.writeCodex("reviewed", events: [start, f.event("turn_aborted", at: f.now)])
+        snapshot = try reader.read(.codex)
+        precondition(snapshot.counts == ThreadCounts(running: 1))
     }
 
     private static func checkClaude(_ f: FeedFixtures, _ reader: DesktopSources) throws {
@@ -92,13 +117,26 @@ extension FeedHealthChecks {
         let pid = ProcessInfo.processInfo.processIdentifier
         let file = runtime.appendingPathComponent("\(pid).json")
         let old = now - 7_200_000
-        try f.writeClaude("long", ["cliSessionId": "worker", "latestUserFrameAt": old, "lastActivityAt": old])
+        try f.writeClaude("long", ["cliSessionId": "worker", "cwd": "/test", "latestUserFrameAt": old, "lastActivityAt": old])
+        let agents = f.home.appendingPathComponent(".claude/projects/-test/worker/subagents")
+        try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+        let active = agents.appendingPathComponent("agent-one.meta.json")
+        try Data(#"{"toolUseId":"one"}"#.utf8).write(to: active)
+        try Data(#"{"toolUseId":"two","finished":true}"#.utf8).write(to: agents.appendingPathComponent("agent-two.meta.json"))
+        let stale = agents.appendingPathComponent("agent-old.meta.json")
+        try Data(#"{"toolUseId":"old"}"#.utf8).write(to: stale)
+        try FileManager.default.setAttributes([.modificationDate: f.now.addingTimeInterval(-8000)], ofItemAtPath: stale.path)
         for (entrypoint, status, expected) in [("t3-code", "busy", 2), ("claude-desktop", "busy", 3),
                                                 ("claude-desktop", "idle", 2)] {
             let worker: [String: Any] = ["pid": pid, "hostSessionId": "long", "sessionId": "worker",
                                          "statusUpdatedAt": old + 10, "entrypoint": entrypoint, "status": status]
             try JSONSerialization.data(withJSONObject: worker).write(to: file)
-            let updated = try reader.read(.claude)
+            var updated = try reader.read(.claude)
+            if expected == 3 {
+                precondition(updated.counts.running == 4 && updated.scoped(to: "/test").counts.running == 2)
+                try Data(#"{"toolUseId":"one","finished":true}"#.utf8).write(to: active)
+                updated = try reader.read(.claude)
+            }
             precondition(updated.counts.running == expected)
         }
     }
@@ -121,6 +159,9 @@ extension FeedHealthChecks {
         var snapshot = try reader.read(.t3)
         precondition(snapshot.counts == ThreadCounts(running: 1, attention: 1, unsettled: 1, blocked: 1))
         precondition(snapshot.threads[.blocked]?.first?.id == "working" && snapshot.requestIDs == ["child-question"])
+        try f.execute("UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved';", on: f.t3)
+        snapshot = try reader.read(.t3)
+        precondition(snapshot.counts == ThreadCounts(running: 3, unsettled: 1))
         try f.execute("UPDATE orchestration_v2_projection_threads SET archived_at = '\(time)' WHERE thread_id = 'child';",
                       on: f.t3)
         snapshot = try reader.read(.t3)
@@ -151,5 +192,23 @@ extension FeedHealthChecks {
         let finished = feed.receive(.success(snapshot), source: .t3, at: f.now.addingTimeInterval(5))
         let duplicate = feed.receive(.success(snapshot), source: .t3, at: f.now.addingTimeInterval(10))
         precondition(finished.newCompletion && !duplicate.newCompletion)
+
+        try f.execute("""
+            UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'child';
+            INSERT INTO orchestration_v2_projection_threads VALUES
+                ('native', 'project', 'Native', '\(time)', NULL, NULL,
+                 '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"working","rootThreadId":"working"}}');
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('working', 'working-run', 'subagent', 'running', '\(time)', '{"childThreadId":"child"}'),
+                ('working', 'working-run', 'subagent', 'running', '\(time)', '{"childThreadId":"native"}');
+            """, on: f.t3)
+        snapshot = try reader.read(.t3)
+        precondition(snapshot.counts == ThreadCounts(running: 3, unsettled: 1))
+        precondition(Set(snapshot.threads[.running, default: []].map(\.id)) == ["finishing", "child", "native"])
+        try f.execute("""
+            UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL WHERE run_id = 'working-run';
+            """, on: f.t3)
+        snapshot = try reader.read(.t3)
+        precondition(snapshot.counts == ThreadCounts(running: 4, unsettled: 1))
     }
 }

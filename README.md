@@ -35,9 +35,9 @@ Choose **Thread counts** or **Image** as the screen. An amber chevron and a smal
 
 | Source | Local coverage |
 | --- | --- |
-| T3 Code | Each listed thread counts once, including work that T3 runs through Codex or Claude. Background subagents, commands, and tools can keep the thread in progress after its main run ends. Child approvals and questions appear on the parent. T3 visits and settlement determine which finished threads remain visible. |
-| Codex Desktop | Timebox reads the latest turn from the local history index and event log, including long turns and pending approvals. An asynchronous question stays pending until the next user message or the end of the turn. Desktop read receipts distinguish unread and reviewed results. |
-| Claude Desktop | Local Code sessions and their side sessions count separately. Timebox matches live Claude Desktop workers to sessions and falls back to recent activity timestamps. It compares the last turn with the last focus time to estimate unread results. Older sessions without a turn timestamp use their completed turn count and last activity. Saved interruptions awaiting a person count as blockers. |
+| T3 Code | Each active thread and running subagent counts once, including work that T3 runs through Codex or Claude. If only subagents remain after a run ends, only those workers count. Background commands and tools can keep the parent in progress. Child approvals and questions appear on the parent. T3 visits and settlement determine which finished threads remain visible. |
+| Codex Desktop | Timebox reads the latest turn from the local history index and event log, including long turns and pending approvals. An asynchronous question stays pending until the next user message or the end of the turn. Running subagents count individually. Desktop read receipts distinguish unread and reviewed results. |
+| Claude Desktop | Local Code sessions and their side sessions count separately. Timebox matches live Claude Desktop workers to sessions and falls back to recent activity timestamps. For running sessions, it counts unfinished subagents recorded in the current turn’s local metadata. It compares the last turn with the last focus time to estimate unread results. Older sessions without a turn timestamp use their completed turn count and last activity. Saved interruptions awaiting a person count as blockers. |
 
 Reviewed Codex and Claude results stay in the third row until archived. The feeds cover local desktop work. Standalone CLI runs, Claude chat, Cowork, and cloud Code are outside their scope.
 
@@ -45,7 +45,7 @@ Reviewed Codex and Claude results stay in the third row until archived. The feed
 
 | On the Timebox | What it counts |
 | --- | --- |
-| Green play symbol | Threads in progress. |
+| Green play symbol | Threads in progress plus active subagents. A running parent with two working subagents counts as three. |
 | Amber exclamation mark or pause symbol | Threads with unread results or pending approvals or questions. |
 | Blue hourglass | Finished threads that have been reviewed and remain open. |
 
