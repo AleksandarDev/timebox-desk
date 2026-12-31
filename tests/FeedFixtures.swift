@@ -6,6 +6,7 @@ struct FeedFixtures {
     let t3: URL
     let codex: URL
     let claude: URL
+    var orca: URL { home.appendingPathComponent("orca") }
     let now: Date
 
     init(home: URL, now: Date = Date()) {
@@ -17,7 +18,7 @@ struct FeedFixtures {
     }
 
     func reader() -> DesktopSources {
-        DesktopSources(t3URL: t3, home: home, isRunning: { _ in true })
+        DesktopSources(t3URL: t3, home: home, orca: OrcaReader(executable: orca), isRunning: { _ in true })
     }
 
     func seed() throws {
@@ -28,12 +29,14 @@ struct FeedFixtures {
         try writeClaude("working", ["lastActivityAt": millis(now), "latestUserFrameAt": millis(now)])
         try writeClaude("finishing", ["lastActivityAt": millis(now), "latestUserFrameAt": millis(now)])
         try writeClaude("reviewed", ["lastTurnEdgeAt": millis(old), "lastFocusedAt": millis(now)])
+        try writeOrcaActivity(working: "working", finishing: "working", at: now)
     }
 
     func seedIncompatible() throws {
         try prepareFolders()
         for file in [t3, codex] { try execute("CREATE TABLE unrelated(id TEXT);", on: file) }
         try writeClaude("changed_schema", ["finishedAt": millis(now)])
+        try writeOrca([["changed_schema": true]])
     }
 
     func addBlockerAndCompletion(at date: Date) throws {
@@ -60,9 +63,10 @@ struct FeedFixtures {
                                     "interruptedAwaitingPerson": true, "interruptedByQuitAt": millis(date)])
         try writeClaude("finishing", ["latestUserFrameAt": millis(now), "lastTurnEdgeAt": millis(date),
                                       "lastFocusedAt": millis(now.addingTimeInterval(-2))])
+        try writeOrcaActivity(working: "blocked", finishing: "done", at: date)
     }
 
-    func resolveBlockers(at date: Date) throws {
+    func resolveBlockers(at date: Date, finishedAt: Date) throws {
         try execute("UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved';", on: t3)
         try writeCodex("working", events: [
             event("task_started", at: now),
@@ -74,12 +78,51 @@ struct FeedFixtures {
         ])
         try writeClaude("working", ["lastActivityAt": millis(date), "latestUserFrameAt": millis(date),
                                     "interruptedAwaitingPerson": false])
+        try writeOrcaActivity(working: "working", finishing: "done", at: finishedAt)
     }
 
     private func prepareFolders() throws {
         for folder in [codex.deletingLastPathComponent(), claude] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
+        try installOrcaFixture()
+    }
+
+    func installOrcaFixture(command: String = #"exec /bin/cat "$0.json""#) throws {
+        let script = """
+            #!/bin/sh
+            [ "$*" = "worktree ps --environment local --limit 2000 --json" ] || exit 1
+            \(command)
+            """
+        try script.write(to: orca, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: orca.path)
+    }
+
+    private func writeOrcaActivity(working: String, finishing: String, at date: Date) throws {
+        try writeOrca([orcaWorkspace([
+            orcaAgent("working", working, at: date),
+            orcaAgent("finishing", finishing, at: date, unread: finishing == "done"),
+            orcaAgent("reviewed", "done", at: now.addingTimeInterval(-30))
+        ])])
+    }
+
+    func orcaAgent(_ id: String, _ state: String, at date: Date, unread: Bool = false) -> [String: Any] {
+        ["paneKey": "pane-\(id)", "orcaSessionId": id, "agentType": "codex",
+         "state": state, "stateStartedAt": millis(date),
+         "mainAgent": ["state": state, "stateStartedAt": millis(date)],
+         "activity": ["listed": true, "status": state, "unread": unread]]
+    }
+
+    func orcaWorkspace(_ agents: [[String: Any]], path: String = "/fixture", host: String = "local",
+                       archived: Bool = false) -> [String: Any] {
+        ["hostId": host, "path": path, "isArchived": archived, "agents": agents]
+    }
+
+    func writeOrca(_ workspaces: [[String: Any]], truncated: Bool = false) throws {
+        let json = try JSONSerialization.data(withJSONObject: [
+            "ok": true, "result": ["worktrees": workspaces, "truncated": truncated]
+        ])
+        try json.write(to: orca.appendingPathExtension("json"), options: .atomic)
     }
 
     private func buildT3() throws {

@@ -5,14 +5,17 @@ final class DesktopSources {
     private let t3URL: URL
     private let codex: CodexDesktopReader
     private let claude: ClaudeDesktopReader
+    private let orca: OrcaReader
     private let isRunning: (ThreadSource) -> Bool
 
     init(t3URL: URL = ThreadReader.defaultURL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+         orca: OrcaReader = OrcaReader(),
          isRunning: @escaping (ThreadSource) -> Bool = { source in
              let identifier = source == .codex ? "com.openai.codex" : "com.anthropic.claudefordesktop"
              return !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty
          }) {
         self.t3URL = t3URL
+        self.orca = orca
         codex = CodexDesktopReader(url: home.appendingPathComponent(".codex/state_5.sqlite"))
         claude = ClaudeDesktopReader(
             root: home.appendingPathComponent("Library/Application Support/Claude/claude-code-sessions"),
@@ -26,17 +29,18 @@ final class DesktopSources {
         case .t3: return try ThreadReader(url: t3URL).read()
         case .codex: return try codex.read(appRunning: isRunning(.codex))
         case .claude: return try claude.read(appRunning: isRunning(.claude))
+        case .orca: return try orca.read()
         }
     }
 }
 
-private func projectForFolder(_ folder: String?) -> DisplayProject {
+func projectForFolder(_ folder: String?) -> DisplayProject {
     guard let folder, !folder.isEmpty else { return DisplayProject(id: "", title: "No project") }
     let url = URL(fileURLWithPath: folder).standardizedFileURL
     return DisplayProject(id: url.path, title: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent, folder: url.path)
 }
 
-private func orderedProjects(_ projects: [String: DisplayProject]) -> [DisplayProject] {
+func orderedProjects(_ projects: [String: DisplayProject]) -> [DisplayProject] {
     projects.values.sorted { left, right in
         let order = left.title.localizedStandardCompare(right.title)
         return order == .orderedSame ? left.id < right.id : order == .orderedAscending

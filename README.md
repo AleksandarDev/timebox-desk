@@ -29,7 +29,9 @@ After a successful connection, Timebox Desk remembers that Evo and reconnects on
 
 ## Feeds and screens
 
-**Combined** is the default feed and includes all enabled tools. Use **Display → Enabled tools** in the app or **Enabled tools** under the menu-bar icon to include or exclude T3 Code, Codex Desktop, and Claude Desktop. Pick **Slideshow** to rotate through enabled tools about every ten seconds. A bar along the bottom of the Evo identifies the current page: left for T3 Code, center for Codex Desktop, right for Claude Desktop. You can also select one tool directly.
+**Combined** is the default feed and includes all enabled tools. Use **Display → Enabled tools** in the app or **Enabled tools** under the menu-bar icon to include or exclude T3 Code, Codex Desktop, Claude Desktop, and Orca. Timebox Desk includes Orca by default when it finds the app on your Mac. If you already saved a tool selection, enable Orca there to add it.
+
+Pick **Slideshow** to rotate through enabled tools about every ten seconds. The bottom bar identifies the current page. From left to right, the four positions are T3 Code (green), Codex Desktop (blue), Claude Desktop (amber), and Orca (purple). You can also select one tool directly.
 
 Choose **Thread counts** or **Image** as the screen. An amber chevron and a small amber bar indicate a blocker in another enabled tool. If the displayed tool also has a blocker, it keeps the pause icon alongside the bar.
 
@@ -38,8 +40,11 @@ Choose **Thread counts** or **Image** as the screen. An amber chevron and a smal
 | T3 Code | Each active thread and running subagent counts once, including work that T3 runs through Codex or Claude. If only subagents remain after a run ends, only those workers count. Background commands and tools can keep the parent in progress. Child approvals and questions appear on the parent. T3 visits and settlement determine which finished threads remain visible. |
 | Codex Desktop | Timebox reads the latest turn from the local history index and event log, including long turns and pending approvals. An asynchronous question stays pending until the next user message or the end of the turn. Running subagents count individually. Desktop read receipts distinguish unread and reviewed results. |
 | Claude Desktop | Local Code sessions and their side sessions count separately. Timebox matches live Claude Desktop workers to sessions and falls back to recent activity timestamps. For running sessions, it counts unfinished subagents recorded in the current turn’s local metadata. It compares the last turn with the last focus time to estimate unread results. Older sessions without a turn timestamp use their completed turn count and last activity. Saved interruptions awaiting a person count as blockers. |
+| Orca | Timebox reads local chat and terminal agents with the CLI bundled in Orca. Working subagents count individually. Approvals and questions appear on the parent. Orca’s unread flag separates unread results from reviewed ones. Clearing a result in Orca removes it from the count. Archived workspaces and remote hosts are excluded. |
 
 Reviewed Codex and Claude results stay in the third row until archived. The feeds cover local desktop work. Standalone CLI runs, Claude chat, Cowork, and cloud Code are outside their scope.
+
+Keep Orca open while using its feed. Timebox Desk runs `orca worktree ps --environment local --limit 2000 --json` and reads status metadata. It does not save prompts or replies. If the command times out or returns a truncated list, the feed shows **Stale** and keeps its last successful counts.
 
 ## The three rows
 
@@ -69,9 +74,9 @@ In **Settings…**, click **Copy Diagnostics** to copy the build and macOS versi
 
 ## Source
 
-The executable at `Timebox Desk.app/Contents/MacOS/TimeboxDesk` accepts `--counts` to print the combined snapshot, `--source t3|codex|claude` to read a single tool, `--project ID` to filter the result, `--db /path/to/statev2.sqlite` to select a different local T3 database, `--connect` to connect at startup, and `--menu-bar` to start with the window closed.
+The executable at `Timebox Desk.app/Contents/MacOS/TimeboxDesk` accepts `--counts` to print the combined snapshot, `--source t3|codex|claude|orca` to read a single tool, `--project ID` to filter the result, `--db /path/to/statev2.sqlite` to select a different local T3 database, `--connect` to connect at startup, and `--menu-bar` to start with the window closed. For Orca, use the absolute workspace path as the project ID.
 
-Run `./tests/check.sh` to test all three feed readers, feed status transitions, blocker pulses, completion checkmarks, connection recovery, and display restoration. The tests use temporary data and a simulated Timebox.
+Run `./tests/check.sh` to test all four feed readers, feed status transitions, blocker pulses, completion checkmarks, connection recovery, and display restoration. The tests use temporary data, a stand-in Orca CLI, and a simulated Timebox.
 
 - [RomRider’s Timebox Evo protocol notes](https://github.com/RomRider/node-divoom-timebox-evo/blob/master/PROTOCOL.md) cover Classic serial framing, brightness, and static images.
 - [Timebox Studio](https://github.com/TheMarco/timebox-studio) documents the macOS serial connection and the Bluetooth LE wrapper.

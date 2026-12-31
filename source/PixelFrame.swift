@@ -66,8 +66,9 @@ struct PixelFrame: Equatable {
         if let page {
             switch page {
             case .t3: frame.paint(["1111"], atX: 0, y: 15, color: .running)
-            case .codex: frame.paint(["1111"], atX: 6, y: 15, color: .unsettled)
-            case .claude: frame.paint(["1111"], atX: 12, y: 15, color: .attention)
+            case .codex: frame.paint(["1111"], atX: 4, y: 15, color: .unsettled)
+            case .claude: frame.paint(["1111"], atX: 8, y: 15, color: .attention)
+            case .orca: frame.paint(["1111"], atX: 12, y: 15, color: Pixel(187, 129, 255))
             }
         }
         return frame

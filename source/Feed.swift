@@ -1,7 +1,7 @@
 import Foundation
 
 enum FeedMode: String, CaseIterable {
-    case combined, slideshow, t3, codex, claude
+    case combined, slideshow, t3, codex, claude, orca
 
     var source: ThreadSource? { ThreadSource(rawValue: rawValue) }
 
@@ -47,7 +47,9 @@ struct FeedStatus: Equatable {
             case .t3: return "Open T3 Code and start or open a thread so it creates its local data."
             case .codex: return "Open a chat in Codex Desktop so it creates its local data."
             case .claude: return "Open a local session in Claude Desktop’s Code tab. Claude chat and cloud sessions are separate."
+            case .orca: return "Install or update Orca on this Mac, then open it. Timebox Desk uses the CLI bundled with Orca."
             }
+        case .stale where source == .orca: return "Open Orca and check that its local workspaces load, then refresh the feeds."
         case .stale: return "Check that the tool can still open its local data, then refresh the feeds."
         case .incompatible: return "This version of Timebox Desk can’t read the tool’s local format. Check for a Timebox Desk update, or disable this feed."
         default: return nil

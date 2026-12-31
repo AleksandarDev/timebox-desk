@@ -15,7 +15,7 @@ if arguments.contains("--counts") {
         let counts: ThreadCounts
         if let key = value("--source"), key != "combined" {
             guard let source = ThreadSource(rawValue: key) else {
-                throw SourceError("Choose combined, t3, codex, or claude.")
+                throw SourceError("Choose combined, t3, codex, claude, or orca.")
             }
             counts = try reader.read(source).scoped(to: projectID).counts
         } else {

@@ -31,6 +31,8 @@ struct FeedHealthChecks {
         precondition(ConnectionStatus.problem(.notReachable, retrying: true).title.contains("Retrying"))
         let missing = FeedStatus(source: .claude, state: .missing)
         precondition(missing.recoveryGuidance?.contains("Code tab") == true)
+        precondition(FeedStatus(source: .orca, state: .missing).recoveryGuidance?.contains("Orca") == true)
+        precondition(FeedStatus(source: .orca, state: .stale).recoveryGuidance?.contains("Orca") == true)
         let healthy = FeedStatus(source: .t3, state: .healthy, lastRefresh: Date(timeIntervalSince1970: 0))
         precondition(healthy.recoveryGuidance == nil)
         let report = DeskDiagnostics.report(version: "1.7 (8)",
@@ -107,7 +109,7 @@ struct FeedHealthChecks {
             let firstRead = startup.receive(.success(updated), source: source, at: refreshed)
             precondition(!firstRead.newBlocker && !firstRead.newCompletion, source.title)
         }
-        try valid.resolveBlockers(at: refreshed)
+        try valid.resolveBlockers(at: refreshed, finishedAt: finished)
         for source in ThreadSource.allCases {
             let updated = try reader.read(source)
             precondition(updated.counts == ThreadCounts(running: 1, attention: 1, unsettled: 1), source.title)
@@ -124,7 +126,7 @@ struct FeedHealthChecks {
         precondition(feeds.status(.t3, at: emptyTime).state == .disabled)
         precondition(feeds.status(.t3, at: emptyTime).lastRefresh == emptyTime)
 
-        print("Passed T3 Code, Codex Desktop, and Claude Desktop counts, feed health, blocker resolution, and completion deduplication.")
+        print("Passed all four feeds’ counts, health, blocker resolution, and completion deduplication.")
     }
 
     @MainActor private static func checkDisplay(in folder: URL) throws {
@@ -134,13 +136,14 @@ struct FeedHealthChecks {
         let suite = "local.timeboxdesk.feed-tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(ThreadSource.allCases.map(\.rawValue), forKey: "enabledSources")
         let link = RecordingLink()
         let desk = DeskApp(sources: fixtures.reader(), connectOnLaunch: true, startInMenuBar: true,
                            defaults: defaults, makeLink: { _, _ in link })
         desk.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         defer { desk.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
 
-        let baseline = TimeboxProtocol.imagePayload(.dashboard(ThreadCounts(running: 6, unsettled: 3)))
+        let baseline = TimeboxProtocol.imagePayload(.dashboard(ThreadCounts(running: 8, unsettled: 4)))
         let checkmark = TimeboxProtocol.imagePayload(.completionCheckmark)
         wait(upTo: 4) { link.output.last == baseline }
         precondition(!link.output.contains(checkmark))
@@ -153,7 +156,7 @@ struct FeedHealthChecks {
         }
 
         try fixtures.addBlockerAndCompletion(at: Date())
-        let counts = ThreadCounts(attention: 6, unsettled: 3, blocked: 3)
+        let counts = ThreadCounts(attention: 8, unsettled: 4, blocked: 4)
         let pulse = TimeboxProtocol.imagePayload(.dashboard(counts, pulse: true))
         let settled = TimeboxProtocol.imagePayload(.dashboard(counts))
         wait(upTo: 7) { link.output.contains(pulse) }
@@ -165,6 +168,23 @@ struct FeedHealthChecks {
         precondition(link.output.last == checkmark)
         wait(upTo: 1.2) { link.output.last == settled }
         precondition(link.output.filter { $0 == checkmark }.count == 1)
+
+        let orca = menu.item(withTitle: "Feed · Combined")!.submenu!.item(withTitle: "Orca")!
+        precondition(app.sendAction(orca.action!, to: orca.target, from: orca))
+        precondition(defaults.string(forKey: "feedMode") == "orca")
+        let single = ThreadCounts(attention: 2, unsettled: 1, blocked: 1, outsideBlocked: 3)
+        precondition(link.output.last == TimeboxProtocol.imagePayload(.dashboard(single)))
+        let toggle = menu.item(withTitle: "Enabled tools")!.submenu!.item(withTitle: "Orca")!
+        precondition(app.sendAction(toggle.action!, to: toggle.target, from: toggle))
+        precondition(defaults.string(forKey: "feedMode") == "combined")
+        precondition(ThreadSource.enabled(in: defaults) == [.t3, .codex, .claude])
+        precondition(link.output.last == TimeboxProtocol.imagePayload(.dashboard(
+            ThreadCounts(attention: 6, unsettled: 3, blocked: 3))))
+
+        for (index, source) in ThreadSource.allCases.enumerated() {
+            let frame = PixelFrame.dashboard(nil, page: source)
+            for x in 0..<16 { precondition((frame[x, 15] != .black) == (x / 4 == index)) }
+        }
         print("Passed live polling with fixture feeds, amber pulse, automatic checkmark, and return to the counts screen.")
     }
 

@@ -8,7 +8,86 @@ extension FeedHealthChecks {
         try checkCodex(fixtures, reader)
         try checkClaude(fixtures, reader)
         try checkT3(fixtures, reader)
-        print("Passed active subagents across all feeds, Codex turns and questions, Claude workers and T3 background work.")
+        try checkOrca(fixtures, reader)
+        print("Passed active subagents, Codex turns, Claude workers, T3 background work and Orca workspace activity.")
+    }
+
+    private static func checkOrca(_ f: FeedFixtures, _ reader: DesktopSources) throws {
+        var chat = f.orcaAgent("chat", "working", at: f.now)
+        chat["prompt"] = String(repeating: "private", count: 40_000)
+        chat["subagentObservation"] = "live"
+        chat["children"] = [
+            ["id": "a", "kind": "agent", "state": "working", "membership": "live"],
+            ["id": "b", "kind": "agent", "state": "working", "membership": "settled"],
+            ["id": "c", "kind": "command", "state": "working"],
+            ["id": "d", "kind": "agent", "state": "idle"]
+        ]
+        chat["subagents"] = [["id": "a", "state": "working"]]
+        var terminal = f.orcaAgent("term", "waiting", at: f.now)
+        terminal["orcaSessionId"] = nil
+        terminal["mainAgent"] = nil
+        var cleared = f.orcaAgent("cleared", "done", at: f.now)
+        cleared["activity"] = ["listed": false]
+        try f.writeOrca([
+            f.orcaWorkspace([chat, chat, cleared], path: "/work/project"),
+            f.orcaWorkspace([terminal], path: "/other/project"),
+            f.orcaWorkspace([f.orcaAgent("old", "working", at: f.now)], archived: true),
+            f.orcaWorkspace([f.orcaAgent("remote", "blocked", at: f.now)], host: "ssh:other")
+        ])
+        var snapshot = try reader.read(.orca)
+        precondition(snapshot.counts == ThreadCounts(running: 2, attention: 1, blocked: 1))
+        precondition(snapshot.projects.count == 2 && snapshot.completions.isEmpty)
+        precondition(snapshot.threads[.blocked]?.first?.id == "pane-term")
+        precondition(snapshot.threads[.running]?.allSatisfy { $0.source == .orca && $0.title == "codex" } == true)
+        var feeds = FeedState()
+        _ = feeds.receive(.success(snapshot), source: .orca, at: f.now)
+        let project = feeds.view(sources: [.orca], selected: nil, projectID: "/work/project")
+        precondition(project?.counts == ThreadCounts(running: 2, outsideBlocked: 1))
+
+        chat["mainAgent"] = ["state": "done", "stateStartedAt": f.millis(f.now), "outcome": "success"]
+        try f.writeOrca([f.orcaWorkspace([chat])])
+        snapshot = try reader.read(.orca)
+        precondition(snapshot.counts == ThreadCounts(running: 1) && snapshot.completions.isEmpty)
+        precondition(snapshot.threads[.running]?.first?.id == "chat/a")
+        chat["children"] = nil
+        chat["subagents"] = [["id": "a", "state": "waiting"], ["id": "b", "state": "working"]]
+        try f.writeOrca([f.orcaWorkspace([chat])])
+        snapshot = try reader.read(.orca)
+        precondition(snapshot.counts == ThreadCounts(running: 1, attention: 1, blocked: 1))
+        precondition(snapshot.threads[.blocked]?.first?.id == "chat" && snapshot.requestIDs.count == 1)
+
+        var interrupted = f.orcaAgent("cancel", "done", at: f.now, unread: true)
+        interrupted["interrupted"] = true
+        var failed = f.orcaAgent("failed", "done", at: f.now)
+        failed["mainAgent"] = ["state": "done", "stateStartedAt": f.millis(f.now), "outcome": "failure"]
+        var reviewed = f.orcaAgent("reviewed", "done", at: f.now)
+        reviewed["subagentObservation"] = "unverifiable"
+        reviewed["subagents"] = [["id": "old", "state": "working"]]
+        try f.writeOrca([f.orcaWorkspace([interrupted, failed, reviewed])])
+        snapshot = try reader.read(.orca)
+        precondition(snapshot.counts == ThreadCounts(attention: 1, unsettled: 2))
+        precondition(Set(snapshot.completions.keys) == ["reviewed"])
+
+        func expectStale() throws {
+            do {
+                _ = try OrcaReader(executable: f.orca, timeout: 0.3).read()
+                preconditionFailure("Incomplete Orca report accepted")
+            } catch let error as SourceError {
+                precondition(error.kind == .stale)
+            }
+        }
+        try f.writeOrca([], truncated: true)
+        try expectStale()
+        try f.installOrcaFixture(command: "exit 1")
+        try expectStale()
+        try f.installOrcaFixture(command: "exec /bin/sleep 5")
+        let start = Date()
+        try expectStale()
+        precondition(Date().timeIntervalSince(start) < 3)
+        try f.installOrcaFixture()
+        try f.writeOrca([])
+        let recovered = try reader.read(.orca)
+        precondition(recovered.counts == ThreadCounts())
     }
 
     private static func checkCodex(_ f: FeedFixtures, _ reader: DesktopSources) throws {

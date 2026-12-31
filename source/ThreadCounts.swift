@@ -16,18 +16,21 @@ struct DisplayProject: Equatable {
 }
 
 enum ThreadSource: String, CaseIterable {
-    case t3, codex, claude
+    case t3, codex, claude, orca
 
     var title: String {
         switch self {
         case .t3: return "T3 Code"
         case .codex: return "Codex Desktop"
         case .claude: return "Claude Desktop"
+        case .orca: return "Orca"
         }
     }
 
     static func enabled(in settings: UserDefaults) -> [ThreadSource] {
-        guard let saved = settings.stringArray(forKey: "enabledSources") else { return allCases }
+        guard let saved = settings.stringArray(forKey: "enabledSources") else {
+            return allCases.filter { $0 != .orca || OrcaReader.installedCLI != nil }
+        }
         return allCases.filter { saved.contains($0.rawValue) }
     }
 }

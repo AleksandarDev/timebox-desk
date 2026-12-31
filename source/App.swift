@@ -281,7 +281,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showPreferences() { preferences.show() }
 
     private func createWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 746, height: 482),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 746, height: 508),
                           styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "Timebox Desk"
